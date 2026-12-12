@@ -2,6 +2,17 @@
 # You can use, redistribute, and/or modify this source code under
 # the terms of the GPL-3.0 license that can be found in the LICENSE file.
 
+import("//build/buildflag_header.gni")
+
+declare_args() {
+  ph_browser_update_origin = ""
+}
+
+buildflag_header("ph_update_buildflags") {
+  header = "ph_update_buildflags.h"
+  flags = [ "PH_BROWSER_UPDATE_ORIGIN=\"$ph_browser_update_origin\"" ]
+}
+
 component("helium_services") {
   sources = [
     "component_keys.h",
@@ -20,4 +31,5 @@ component("helium_services") {
   ]
 
   defines = [ "IS_HELIUM_IMPL" ]
+  deps = [ ":ph_update_buildflags" ]
 }

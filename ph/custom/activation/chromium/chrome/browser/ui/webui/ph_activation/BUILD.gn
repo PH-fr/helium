@@ -1,0 +1,30 @@
+# ph Browser customization.
+source_set("ph_activation") {
+  sources = [
+    "activation_ui.cc",
+    "cyber_demo_ui.cc",
+  ]
+  public = [
+    "activation_ui.h",
+    "cyber_demo_ui.h",
+  ]
+  public_deps = [
+    "//chrome/browser/ui/webui/top_chrome",
+    "//content/public/browser",
+  ]
+  deps = [
+    "//base",
+    "//chrome/browser/profiles:profile",
+    "//chrome/browser/search_engines",
+    "//components/ph_activation",
+    "//components/ph_activation:resources",
+    "//components/search_engines",
+    "//components/download/public/common:public",
+    "//extensions/browser",
+    "//net",
+    "//services/network/public/cpp",
+    "//services/network/public/mojom",
+    "//ui/base",
+    "//url",
+  ]
+}

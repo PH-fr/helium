@@ -34,7 +34,7 @@ def source_files(sources_dir):
     """Returns the relative paths of all files in sources_dir"""
     files = [
         path.relative_to(sources_dir).as_posix() for path in sources_dir.rglob('*')
-        if path.is_file()
+        if path.is_file() and path.name != '.DS_Store'
     ]
 
     # rglob order depends on the file system, sort for stable output
