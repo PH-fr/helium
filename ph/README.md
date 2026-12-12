@@ -3,7 +3,7 @@
 Les dépôts `helium-macos` et `helium-windows` épinglent le même commit de
 `PH-fr/helium`. Le portail reste dans `7-fr/ph.fr`. Pour une livraison commune,
 modifier `portal-revision.txt` dans le socle, puis mettre à jour les deux
-sous-modules vers le même commit de `ph/main`. Le workflow **Check the shared ph
+sous-modules vers le même commit de `main`. Le workflow **Check the shared ph
 revision** vérifie le commit épinglé dans chaque dépôt de packaging.
 
 La préparation réutilise les étapes Helium, puis applique la personnalisation
