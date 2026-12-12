@@ -1,54 +1,28 @@
 --- /dev/null
 +++ b/chrome/browser/extensions/ph_ghostery_lab.h
-@@ -0,0 +1,53 @@
+@@ -0,0 +1,27 @@
 +#ifndef CHROME_BROWSER_EXTENSIONS_PH_GHOSTERY_LAB_H_
 +#define CHROME_BROWSER_EXTENSIONS_PH_GHOSTERY_LAB_H_
 +
 +#include <string>
 +
-+#include "base/command_line.h"
-+#include "base/files/file_util.h"
-+#include "base/version.h"
-+#include "build/build_config.h"
-+
-+#if BUILDFLAG(IS_MAC)
-+#include "base/apple/bundle_locations.h"
-+#endif
++#include "base/files/file_path.h"
 +
 +namespace extensions::ph_ghostery {
 +
 +inline constexpr char kId[] = "gachnfhfheonlkffccfmjgfcolgclbkf";
-+inline constexpr char kVersion[] = "10.6.14";
 +
-+inline base::FilePath BundleDirectory() {
-+#if BUILDFLAG(IS_MAC)
-+  return base::apple::OuterBundlePath().AppendASCII("Contents/Resources");
-+#elif BUILDFLAG(IS_WIN)
-+  const auto* command = base::CommandLine::ForCurrentProcess();
-+  const auto profile = command->GetSwitchValuePath("user-data-dir");
-+  if (command->HasSwitch("ph-ghostery-lab") && profile.IsAbsolute() &&
-+      profile.BaseName().MaybeAsASCII() == "demo-a-team") {
-+    return profile;
-+  }
-+#endif
-+  return {};
-+}
-+
-+inline std::string BundledVersion() {
-+  const auto directory = BundleDirectory();
++struct BundledExtension {
++  base::FilePath crx_path;
 +  std::string version;
-+  if (!directory.empty() &&
-+      base::ReadFileToStringWithMaxSize(
-+          directory.AppendASCII("ph-ghostery.version"), &version, 32) &&
-+      base::Version(version).IsValid() &&
-+      base::PathExists(directory.AppendASCII("ph-ghostery.crx"))) {
-+    return version;
-+  }
-+  return {};
-+}
++};
++
++// Called on the browser main thread before Chromium disallows blocking I/O.
++void Initialize();
++const BundledExtension* GetBundledExtension();
 +
 +inline bool IsLabEnabled() {
-+  return !BundledVersion().empty();
++  return GetBundledExtension() != nullptr;
 +}
 +
 +}  // namespace extensions::ph_ghostery
@@ -56,7 +30,29 @@
 +#endif  // CHROME_BROWSER_EXTENSIONS_PH_GHOSTERY_LAB_H_
 --- a/chrome/browser/extensions/external_provider_impl.cc
 +++ b/chrome/browser/extensions/external_provider_impl.cc
-@@ -39,6 +39,7 @@
+@@ -8,6 +8,7 @@
+ 
+ #include <algorithm>
+ #include <memory>
++#include <optional>
+ #include <set>
+ #include <string_view>
+ #include <utility>
+@@ -16,11 +17,13 @@
+ #include "base/check.h"
+ #include "base/command_line.h"
+ #include "base/files/file_path.h"
++#include "base/files/file_util.h"
+ #include "base/i18n/language_tag.h"
+ #include "base/i18n/tag_converters.h"
+ #include "base/logging.h"
+ #include "base/memory/scoped_refptr.h"
+ #include "base/metrics/field_trial.h"
++#include "base/no_destructor.h"
+ #include "base/strings/string_util.h"
+ #include "base/trace_event/trace_event.h"
+ #include "base/values.h"
+@@ -39,6 +42,7 @@
  #include "chrome/browser/extensions/external_pref_loader.h"
  #include "chrome/browser/extensions/forced_extensions/install_stage_tracker_factory.h"
  #include "chrome/browser/extensions/initial_external_extension_loader.h"
@@ -64,7 +60,18 @@
  #include "chrome/browser/policy/profile_policy_connector.h"
  #include "chrome/browser/profiles/profile.h"
  #include "chrome/browser/profiles/profiles_state.h"
-@@ -127,6 +128,28 @@
+@@ -61,6 +65,10 @@
+ #include "extensions/common/manifest.h"
+ #include "ui/base/l10n/l10n_util.h"
+ 
++#if BUILDFLAG(IS_MAC)
++#include "base/apple/bundle_locations.h"
++#endif
++
+ #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
+ #include "chrome/browser/extensions/policy_dse_ntp_override_metrics_reporter.h"
+ #endif
+@@ -127,7 +135,76 @@
  
  #endif  // BUILDFLAG(IS_CHROMEOS)
  
@@ -72,12 +79,12 @@
 +class PhGhosteryLabLoader final : public ExternalLoader {
 + public:
 +  void StartLoading() override {
-+    const auto crx_path = ph_ghostery::BundleDirectory().AppendASCII("ph-ghostery.crx");
++    const auto* bundle = ph_ghostery::GetBundledExtension();
++    CHECK(bundle);
 +    base::DictValue extension;
-+    extension.Set(ExternalProviderImpl::kExternalCrx, crx_path.AsUTF8Unsafe());
-+    const auto version = ph_ghostery::BundledVersion();
-+    extension.Set(ExternalProviderImpl::kExternalVersion,
-+                  version.empty() ? ph_ghostery::kVersion : version);
++    extension.Set(ExternalProviderImpl::kExternalCrx,
++                  bundle->crx_path.AsUTF8Unsafe());
++    extension.Set(ExternalProviderImpl::kExternalVersion, bundle->version);
 +    base::DictValue prefs;
 +    prefs.Set(ph_ghostery::kId, std::move(extension));
 +    LoadFinished(std::move(prefs));
@@ -91,9 +98,57 @@
 +#endif  // BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
 +
  }  // namespace
++
++namespace ph_ghostery {
++namespace {
++
++base::FilePath BundleDirectory() {
++#if BUILDFLAG(IS_MAC)
++  return base::apple::OuterBundlePath().AppendASCII("Contents/Resources");
++#else
++#if BUILDFLAG(IS_WIN)
++  const auto* command = base::CommandLine::ForCurrentProcess();
++  const auto profile = command->GetSwitchValuePath("user-data-dir");
++  if (command->HasSwitch("ph-ghostery-lab") && profile.IsAbsolute() &&
++      profile.BaseName().MaybeAsASCII() == "demo-a-team") {
++    return profile;
++  }
++#endif
++  return {};
++#endif
++}
++
++std::optional<BundledExtension>& StartupBundle() {
++  static base::NoDestructor<std::optional<BundledExtension>> bundle;
++  return *bundle;
++}
++
++}  // namespace
++
++void Initialize() {
++  const auto directory = BundleDirectory();
++  if (directory.empty()) {
++    return;
++  }
++  const auto crx_path = directory.AppendASCII("ph-ghostery.crx");
++  std::string version;
++  if (base::ReadFileToStringWithMaxSize(
++          directory.AppendASCII("ph-ghostery.version"), &version, 32) &&
++      base::Version(version).IsValid() && base::PathExists(crx_path)) {
++    StartupBundle().emplace(crx_path, std::move(version));
++  }
++}
++
++const BundledExtension* GetBundledExtension() {
++  const auto& bundle = StartupBundle();
++  return bundle ? &*bundle : nullptr;
++}
++
++}  // namespace ph_ghostery
  
  // Constants for keeping track of extension preferences in a dictionary.
-@@ -882,6 +905,19 @@
+ const char ExternalProviderImpl::kInstallParam[] = "install_parameter";
+@@ -882,6 +959,19 @@
  
  #endif  // BUILDFLAG(IS_CHROMEOS)
    if (!profile->GetPrefs()->GetBoolean(pref_names::kBlockExternalExtensions)) {
@@ -156,3 +211,15 @@
    for (const auto& entry : settings_by_id_) {
      if (entry.second->toolbar_pin == ManagedToolbarPinMode::kForcePinned) {
        force_pinned_list.insert(entry.first);
+--- a/chrome/browser/chrome_browser_main.cc
++++ b/chrome/browser/chrome_browser_main.cc
+@@ -42,2 +42,3 @@
+ #include "chrome/browser/enterprise/chrome_browser_main_extra_parts_enterprise.h"
++#include "chrome/browser/extensions/ph_ghostery_lab.h"
+ #include "chrome/browser/first_run/bookmark_importer.h"
+@@ -1173,2 +1174,5 @@
+   TRACE_EVENT0("startup", "ChromeBrowserMainParts::PreCreateThreads");
++#if BUILDFLAG(ENABLE_EXTENSIONS) && (BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN))
++  extensions::ph_ghostery::Initialize();
++#endif
+   result_code_ = PreCreateThreadsImpl();
