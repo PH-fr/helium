@@ -1685,10 +1685,11 @@ void ActivationService::RequestComplete(Endpoint endpoint,
     response.status = info->headers->response_code();
     response.nonce =
         info->headers->GetNormalizedHeader("DPoP-Nonce").value_or("");
+    size_t retry_after_index = 0;
+    const auto retry_after =
+        info->headers->EnumerateHeader(&retry_after_index, "Retry-After");
     int delay = 0;
-    if (base::StringToInt(
-            info->headers->GetNormalizedHeader("Retry-After").value_or(""),
-            &delay)) {
+    if (retry_after && base::StringToInt(*retry_after, &delay)) {
       response.retry_after = base::Seconds(std::clamp(delay, 0, 86400));
     }
     if (body) {
