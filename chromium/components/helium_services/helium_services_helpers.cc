@@ -9,6 +9,7 @@
 #include "base/command_line.h"
 #include "base/functional/bind.h"
 #include "base/strings/stringprintf.h"
+#include "components/helium_services/ph_update_buildflags.h"
 #include "components/helium_services/pref_names.h"
 #include "components/helium_services/schema.h"
 #include "components/prefs/pref_service.h"
@@ -28,12 +29,12 @@ namespace helium {
 #endif
 
 #if defined(UPDATES_SUPPORTED)
-constexpr std::string_view kUpdateBaseUrl = "https://updates.helium.computer/";
+constexpr std::string_view kUpdateBaseUrl = BUILDFLAG(PH_BROWSER_UPDATE_ORIGIN);
 constexpr const char kUpdatePath[] =
 #if BUILDFLAG(IS_MAC)
     "mac/appcast-" CPU_ARCH_STR ".xml";
 #elif BUILDFLAG(IS_WIN)
-    "win/appcast.xml";
+    "win/appcast-" CPU_ARCH_STR ".xml";
 #endif
 
 // Duplicated from helium_flag_choices.h to avoid importing it.
@@ -155,7 +156,8 @@ GURL GetBrowserUpdateURL(const PrefService& prefs) {
     baseUrl =
         command_line->GetSwitchValueASCII(helium::kUpdateServerUrlCommandLine);
   }
-  return GURL(baseUrl).Resolve(kUpdatePath);
+  const auto origin = GetValidUserOverridenURL(baseUrl);
+  return origin ? origin->Resolve(kUpdatePath) : GetDummyURL();
 #else
   return GetDummyURL();
 #endif
