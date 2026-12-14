@@ -13,7 +13,7 @@
      deps += [
 --- a/chrome/browser/chrome_browser_main.cc
 +++ b/chrome/browser/chrome_browser_main.cc
-@@ -55,6 +55,11 @@
+@@ -55,6 +55,17 @@
  #include "chrome/browser/metrics/expired_histograms_array.h"
  #include "chrome/browser/metrics/shutdown_watcher_helper.h"
  #include "chrome/browser/net/system_network_context_manager.h"
@@ -22,10 +22,16 @@
 +#include "components/ph_activation/activation_service.h"
 +#include "content/public/browser/page_navigator.h"
 +#endif
++
++#if BUILDFLAG(IS_WIN)
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/browser_window/public/global_browser_collection.h"
++#include "chrome/browser/ui/tabs/tab_strip_model.h"
++#endif
  #include "chrome/browser/performance_manager/public/chrome_browser_main_extra_parts_performance_manager.h"
  #include "chrome/browser/performance_monitor/chrome_browser_main_extra_parts_performance_monitor.h"
  #include "chrome/browser/policy/chrome_browser_policy_connector.h"
-@@ -1735,6 +1740,26 @@
+@@ -1735,6 +1746,26 @@
  
  void ChromeBrowserMainParts::PreBrowserStart() {
    TRACE_EVENT0("startup", "ChromeBrowserMainParts::PreBrowserStart");
@@ -52,7 +58,7 @@
    for (auto& chrome_extra_part : chrome_extra_parts_) {
      chrome_extra_part->PreBrowserStart();
    }
-@@ -2238,6 +2263,9 @@
+@@ -2238,6 +2269,9 @@
  }
  
  void ChromeBrowserMainParts::PostMainMessageLoopRun() {
