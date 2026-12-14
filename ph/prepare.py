@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 
-from apply_custom_strings import apply_strings, apply_webui_links
+from apply_custom_strings import apply_product_name, apply_strings, apply_webui_links
 from install_ph_activation import install, install_file
 
 
@@ -21,6 +21,9 @@ COMMON_PATCHES = (
     'webui.patch', 'activation/activation.patch', 'ghostery-lab.patch',
     'vaultwarden-lab.patch', 'downloads.patch', 'sidebar.patch',
     'ph-navigation.patch', 'home-url.patch', 'cyber-demo.patch',
+    'safe-search.patch',
+    'gpc.patch',
+    'profile-branding.patch',
 )
 
 
@@ -74,7 +77,10 @@ def prepare(args):
     core_sha = revision(ROOT)
     platform_sha = revision(platform_repo)
     names = list(COMMON_PATCHES)
-    names.append('storage.patch' if args.platform == 'mac' else 'windows-identity.patch')
+    if args.platform == 'mac':
+        names.extend(('storage.patch', 'mac-notifications.patch'))
+    else:
+        names.append('windows-identity.patch')
     portal_target = chromium / 'components/ph_activation/resources'
 
     with tempfile.TemporaryDirectory(prefix='ph-home-') as workspace:
@@ -88,6 +94,7 @@ def prepare(args):
             apply_patch(CUSTOM / name, chromium, args.patch_bin)
         apply_strings(CUSTOM, chromium)
         apply_webui_links(chromium)
+        apply_product_name(CUSTOM, chromium)
         configure_branding(chromium, args.platform)
         if args.platform == 'mac':
             for entry in (CUSTOM / 'resources.txt').read_text(encoding='utf-8').splitlines():

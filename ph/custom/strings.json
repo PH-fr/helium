@@ -74,6 +74,18 @@
     "fr": "{name} ne peut pas identifier ni définir le navigateur par défaut"
   },
   {
+    "file": "chrome/app/settings_strings.grdp",
+    "id": "IDS_SETTINGS_GLOBAL_PRIVACY_CONTROL",
+    "en": "Global Privacy Control",
+    "fr": "Global Privacy Control"
+  },
+  {
+    "file": "chrome/app/settings_strings.grdp",
+    "id": "IDS_SETTINGS_GLOBAL_PRIVACY_CONTROL_DESCRIPTION",
+    "en": "Tell websites to not sell or share your personal data",
+    "fr": "Indiquer automatiquement aux sites Web que vous refusez la vente ou le partage de vos données personnelles."
+  },
+  {
     "file": "components/components_chromium_strings.grd",
     "id": "IDS_VERSION_UI_LICENSE",
     "en": "{name} is based on Helium by The Helium Authors, the <ph name=\"BEGIN_LINK_CHROMIUM\">&lt;a target=\"_blank\" href=\"$1\" aria-description=\"$3\"&gt;</ph>Chromium<ph name=\"END_LINK_CHROMIUM\">&lt;/a&gt;</ph> open source project, and other <ph name=\"BEGIN_LINK_OSS\">&lt;a target=\"_blank\" href=\"$2\" aria-description=\"$3\"&gt;</ph>open source software<ph name=\"END_LINK_OSS\">&lt;/a&gt;</ph>.",

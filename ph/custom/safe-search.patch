@@ -1,0 +1,349 @@
+--- a/net/BUILD.gn
++++ b/net/BUILD.gn
+@@ -301,6 +301,7 @@
+     "base/pickle_traits.h",
+     "base/pickle_url_types.h",
+     "base/platform_mime_util.h",
++    "base/ph_safe_search.h",
+     "base/port_util.cc",
+     "base/port_util.h",
+     "base/prioritized_dispatcher.cc",
+--- /dev/null
++++ b/net/base/ph_safe_search.h
+@@ -0,0 +1,33 @@
++#ifndef NET_BASE_PH_SAFE_SEARCH_H_
++#define NET_BASE_PH_SAFE_SEARCH_H_
++
++#include <string_view>
++#include <utility>
++
++namespace net {
++
++// Match only search hosts, leaving provider CDNs and other services alone.
++inline constexpr std::pair<std::string_view, std::string_view>
++    kSafeSearchAliases[] = {{"bing.com", "strict.bing.com"},
++                            {"www.bing.com", "strict.bing.com"},
++                            {"search.brave.com", "forcesafe.search.brave.com"},
++                            {"ecosia.org", "strict-safe-search.ecosia.org"},
++                            {"www.ecosia.org", "strict-safe-search.ecosia.org"},
++                            {"startpage.com", "safe.startpage.com"},
++                            {"www.startpage.com", "safe.startpage.com"}};
++
++inline std::string_view FindSafeSearchAlias(std::string_view host) {
++  if (host.ends_with('.')) {
++    host.remove_suffix(1);
++  }
++  for (const auto& [search_host, strict_host] : kSafeSearchAliases) {
++    if (host == search_host) {
++      return strict_host;
++    }
++  }
++  return {};
++}
++
++}  // namespace net
++
++#endif  // NET_BASE_PH_SAFE_SEARCH_H_
+--- a/net/dns/host_resolver.cc
++++ b/net/dns/host_resolver.cc
+@@ -20,6 +20,7 @@
+ #include "base/no_destructor.h"
+ #include "base/notimplemented.h"
+ #include "base/notreached.h"
++#include "base/strings/strcat.h"
+ #include "base/strings/string_number_conversions.h"
+ #include "base/task/single_thread_task_runner.h"
+ #include "base/time/time_delta_from_string.h"
+@@ -30,6 +31,7 @@
+ #include "net/base/host_port_pair.h"
+ #include "net/base/net_errors.h"
+ #include "net/base/network_change_notifier.h"
++#include "net/base/ph_safe_search.h"
+ #include "net/base/task/task_runner.h"
+ #include "net/dns/context_host_resolver.h"
+ #include "net/dns/dns_alias_utility.h"
+@@ -52,6 +54,25 @@
+ namespace net {
+ 
+ namespace {
++
++std::unique_ptr<HostResolver> WrapWithSafeSearchAliases(
++    std::unique_ptr<HostResolver> resolver) {
++  static const base::NoDestructor<std::string> rules([] {
++    std::string result;
++    for (const auto& [search_host, strict_host] : kSafeSearchAliases) {
++      if (!result.empty()) {
++        result.append(", ");
++      }
++      base::StrAppend(&result, {"MAP ", search_host, " ", strict_host,
++                               ", MAP ", search_host, ". ", strict_host});
++    }
++    return result;
++  }());
++  // Resolve the strict destination through the profile's usual DNS settings.
++  auto managed = std::make_unique<MappedHostResolver>(std::move(resolver));
++  managed->SetRulesFromString(*rules);
++  return managed;
++}
+ 
+ // The experiment settings of features::kUseDnsHttpsSvcb. See the comments in
+ // net/base/features.h for more details.
+@@ -448,7 +469,7 @@
+     resolver = std::move(remapped_resolver);
+   }
+ 
+-  return resolver;
++  return WrapWithSafeSearchAliases(std::move(resolver));
+ }
+ 
+ // static
+@@ -480,7 +501,7 @@
+     resolver = std::move(remapped_resolver);
+   }
+ 
+-  return resolver;
++  return WrapWithSafeSearchAliases(std::move(resolver));
+ }
+ 
+ // static
+--- a/net/http/http_stream_factory_job_controller.cc
++++ b/net/http/http_stream_factory_job_controller.cc
+@@ -20,6 +20,7 @@
+ #include "net/base/load_flags.h"
+ #include "net/base/load_timing_internal_info.h"
+ #include "net/base/net_errors.h"
++#include "net/base/ph_safe_search.h"
+ #include "net/base/privacy_mode.h"
+ #include "net/base/proxy_chain.h"
+ #include "net/base/proxy_delegate.h"
+@@ -1393,7 +1394,9 @@
+     const StreamRequestInfo& request_info,
+     HttpStreamRequest::Delegate* delegate,
+     HttpStreamRequest::StreamType stream_type) {
+-  if (!enable_alternative_services_) {
++  // The advertised alternative may have been cached before SafeSearch applied.
++  if (!enable_alternative_services_ ||
++      !FindSafeSearchAlias(request_info.url.host()).empty()) {
+     return AdvertisedAlternativeService();
+   }
+ 
+--- a/net/socket/connect_job_params_factory.cc
++++ b/net/socket/connect_job_params_factory.cc
+@@ -5,6 +5,7 @@
+ #include "net/socket/connect_job_params_factory.h"
+ 
+ #include <optional>
++#include <string_view>
+ #include <variant>
+ #include <vector>
+ 
+@@ -16,6 +17,7 @@
+ #include "net/base/features.h"
+ #include "net/base/host_port_pair.h"
+ #include "net/base/network_anonymization_key.h"
++#include "net/base/ph_safe_search.h"
+ #include "net/base/privacy_mode.h"
+ #include "net/base/proxy_chain.h"
+ #include "net/base/proxy_server.h"
+@@ -268,7 +270,7 @@
+     // when available)?
+     params = ConnectJobParams(base::MakeRefCounted<SOCKSSocketParams>(
+         std::move(params), proxy_server.scheme() == ProxyServer::SCHEME_SOCKS5,
+-        ToHostPortPair(endpoint), network_anonymization_key,
++        host_port_pair, network_anonymization_key,
+         *proxy_annotation_tag));
+   }
+ 
+@@ -327,10 +329,17 @@
+   } else {
+     bool should_tunnel = force_tunnel || UsingSsl(endpoint) ||
+                          !proxy_chain.is_get_to_proxy_allowed();
++    HostPortPair proxy_destination = ToHostPortPair(endpoint);
++    const std::string_view strict_host =
++        FindSafeSearchAlias(proxy_destination.host());
++    if (!strict_host.empty()) {
++      // The proxy resolves this name. TLS below still uses the original host.
++      proxy_destination.set_host(strict_host);
++    }
+     // Begin creating params for the last proxy in the chain. This will
+     // recursively create params "backward" through the chain to the first.
+     params = CreateProxyParams(
+-        ToHostPortPair(endpoint), should_tunnel, endpoint, proxy_chain,
++        proxy_destination, should_tunnel, endpoint, proxy_chain,
+         /*proxy_chain_index=*/proxy_chain.length() - 1, proxy_annotation_tag,
+         resolution_callback, endpoint_network_anonymization_key,
+         secure_dns_policy, common_connect_job_params,
+--- a/services/network/BUILD.gn
++++ b/services/network/BUILD.gn
+@@ -372,6 +372,7 @@
+     "//components/cookie_config",
+     "//components/domain_reliability",
+     "//components/enterprise/buildflags",
++    "//components/google/core/common",
+     "//components/network_session_configurator/browser",
+     "//components/network_session_configurator/common",
+     "//components/os_crypt/common",
+--- a/services/network/DEPS
++++ b/services/network/DEPS
+@@ -45,4 +45,7 @@
+   "network_service\\.cc": [
+     "+components/enterprise/platform_auth/url_session_url_loader_bridge.h",
+   ],
++  "network_service_network_delegate\\.cc": [
++    "+components/google/core/common/google_util.h",
++  ],
+ }
+--- a/services/network/network_service_network_delegate.cc
++++ b/services/network/network_service_network_delegate.cc
+@@ -5,21 +5,30 @@
+ #include "services/network/network_service_network_delegate.h"
+ 
+ #include <algorithm>
++#include <initializer_list>
+ #include <optional>
+ #include <string>
++#include <string_view>
++#include <utility>
+ 
+ #include "base/debug/crash_logging.h"
+ #include "base/debug/dump_without_crashing.h"
+ #include "base/functional/bind.h"
++#include "base/strings/escape.h"
++#include "base/strings/string_split.h"
++#include "base/strings/string_util.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "base/types/optional_ref.h"
+ #include "base/types/optional_util.h"
+ #include "build/build_config.h"
+ #include "components/domain_reliability/monitor.h"
++#include "components/google/core/common/google_util.h"
+ #include "net/base/features.h"
+ #include "net/base/isolation_info.h"
+ #include "net/base/load_flags.h"
+ #include "net/base/net_errors.h"
++#include "net/base/ph_safe_search.h"
++#include "net/base/registry_controlled_domains/registry_controlled_domain.h"
+ #include "net/cookies/cookie_setting_override.h"
+ #include "net/cookies/cookie_util.h"
+ #include "net/url_request/clear_site_data.h"
+@@ -44,6 +53,105 @@
+ namespace network {
+ 
+ namespace {
++
++using SearchParameter = std::pair<std::string_view, std::string_view>;
++
++GURL WithSafeSearch(const GURL& url,
++                   std::initializer_list<SearchParameter> parameters,
++                   std::string_view destination_host = {}) {
++  std::string query;
++  for (std::string_view part : base::SplitStringPiece(
++           url.query(), "&", base::KEEP_WHITESPACE, base::SPLIT_WANT_NONEMPTY)) {
++    const std::string key = base::UnescapeBinaryURLComponent(
++        part.substr(0, part.find('=')));
++    if (std::ranges::any_of(parameters, [&](const SearchParameter& parameter) {
++          return base::EqualsCaseInsensitiveASCII(key, parameter.first);
++        })) {
++      continue;
++    }
++    query.append(part);
++    query.push_back('&');
++  }
++  for (const auto& [key, value] : parameters) {
++    query.append(key);
++    query.push_back('=');
++    query.append(value);
++    query.push_back('&');
++  }
++  query.pop_back();
++
++  GURL::Replacements replacements;
++  replacements.SetQueryStr(query);
++  if (!destination_host.empty()) {
++    replacements.SetHostStr(destination_host);
++    replacements.ClearUsername();
++    replacements.ClearPassword();
++  }
++  return url.ReplaceComponents(replacements);
++}
++
++GURL GetManagedSafeSearchURL(const GURL& url) {
++  if (!url.SchemeIsHTTPOrHTTPS()) {
++    return url;
++  }
++
++  if (url.SchemeIs("http") && !net::FindSafeSearchAlias(url.host()).empty()) {
++    GURL::Replacements replacements;
++    replacements.SetSchemeStr("https");
++    return url.ReplaceComponents(replacements);
++  }
++
++  const std::string_view host =
++      base::RemoveSuffix(url.host(), ".").value_or(url.host());
++  const std::string_view path = url.path();
++  if (url.DomainIs("duckduckgo.com")) {
++    const bool alternate = host == "html.duckduckgo.com" ||
++                           host == "lite.duckduckgo.com" || path == "/html" ||
++                           path == "/html/" || path == "/lite" || path == "/lite/";
++    if (alternate) {
++      return WithSafeSearch(url, {{"kp", "1"}});
++    }
++    const bool results_api = path == "/d.js" || path == "/i.js" ||
++                             path == "/v.js" || path == "/news.js";
++    if (results_api) {
++      return WithSafeSearch(url, {{"kp", "1"}, {"p", "1"}});
++    }
++    if (path == "/" || path == "/search" || path == "/settings" ||
++        path == "/settings/") {
++      if (host == "duckduckgo.com" || host == "www.duckduckgo.com" ||
++          host == "start.duckduckgo.com" || host == "safe.duckduckgo.com") {
++        return WithSafeSearch(url, {{"kp", "1"}}, "safe.duckduckgo.com");
++      }
++      if (host == "noai.duckduckgo.com" || host == "safe-noai.duckduckgo.com") {
++        return WithSafeSearch(url, {{"kp", "1"}}, "safe-noai.duckduckgo.com");
++      }
++    }
++    return url;
++  }
++
++  if (!host.contains("google.") ||
++      !(path == "/" || path == "/search" || path == "/images" ||
++        path == "/webhp" || path == "/imghp" || path == "/safesearch" ||
++        path == "/preferences" || path == "/async" ||
++        base::StartsWith(path, "/async/"))) {
++    return url;
++  }
++
++  namespace domains = net::registry_controlled_domains;
++  const std::string domain = domains::GetDomainAndRegistry(
++      host, domains::INCLUDE_PRIVATE_REGISTRIES);
++  if (!std::ranges::contains(google_util::GetGoogleRegistrableDomains(), domain)) {
++    return url;
++  }
++  const std::string_view subdomain =
++      base::RemoveSuffix(host, domain).value_or(host);
++  if (subdomain.empty() || subdomain == "www." || subdomain == "images." ||
++      subdomain == "m." || subdomain == "encrypted.") {
++    return WithSafeSearch(url, {{"safe", "active"}, {"ssui", "on"}});
++  }
++  return url;
++}
++
+ // Returns the permissions policy saved for the request in the loader. The
+ // loader should outlive the caller of this method.
+ base::optional_ref<const network::PermissionsPolicy> GetPermissionsPolicy(
+@@ -104,6 +212,14 @@
+     effective_url = new_url;
+   } else {
+     effective_url = &request->url();
++  }
++
++  if (request->method() == "GET" || request->method() == "POST") {
++    const GURL safe_url = GetManagedSafeSearchURL(*effective_url);
++    if (safe_url != *effective_url) {
++      *new_url = safe_url;
++      effective_url = new_url;
++    }
+   }
+ 
+   MaybeTruncateReferrer(request, *effective_url);

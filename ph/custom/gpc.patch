@@ -1,0 +1,602 @@
+--- a/chrome/browser/ui/browser_ui_prefs.cc
++++ b/chrome/browser/ui/browser_ui_prefs.cc
+@@ -192,7 +192,7 @@
+   registry->RegisterBooleanPref(
+       prefs::kEnableDoNotTrack, false,
+       user_prefs::PrefRegistrySyncable::SYNCABLE_PREF);
+-  registry->RegisterBooleanPref(prefs::kHeliumGlobalPrivacyControl, false);
++  registry->RegisterBooleanPref(prefs::kHeliumGlobalPrivacyControl, true);
+ #if !BUILDFLAG(IS_CHROMEOS) && !BUILDFLAG(IS_ANDROID)
+   registry->RegisterBooleanPref(prefs::kPrintPreviewUseSystemDefaultPrinter,
+                                 false);
+--- a/third_party/blink/public/mojom/navigation/navigation_params.mojom
++++ b/third_party/blink/public/mojom/navigation/navigation_params.mojom
+@@ -783,6 +783,9 @@
+   // network.mojom.RestrictedDeviceBoundSessionManager. Computed from facts that
+   // do not change for the document's life. Defaults to false.
+   bool can_use_device_bound_session_js_api = false;
++
++  // GPC preference captured when the top-level document began navigating.
++  bool global_privacy_control_at_navigation = false;
+ };
+ 
+ // Parameters used to dispatch the `pageswap` event on the old Document for
+--- a/content/browser/renderer_host/navigation_controller_impl.cc
++++ b/content/browser/renderer_host/navigation_controller_impl.cc
+@@ -4851,7 +4851,8 @@
+           params.internal_scroll_to_text_fragment,
+           /*is_secure_context_root=*/false,
+           blink::mojom::ScriptInjectionPolicy::kNone,
+-          /*can_use_device_bound_session_js_api=*/false);
++          /*can_use_device_bound_session_js_api=*/false,
++          /*global_privacy_control_at_navigation=*/false);
+ 
+   // internal_scroll_to_text_fragment should only be set for browser-initiated
+   // navigations.
+--- a/content/browser/renderer_host/navigation_entry_impl.cc
++++ b/content/browser/renderer_host/navigation_entry_impl.cc
+@@ -1124,7 +1124,8 @@
+           /*internal_scroll_to_text_fragment=*/std::nullopt,
+           /*is_secure_context_root=*/false,
+           blink::mojom::ScriptInjectionPolicy::kNone,
+-          /*can_use_device_bound_session_js_api=*/false);
++          /*can_use_device_bound_session_js_api=*/false,
++          /*global_privacy_control_at_navigation=*/false);
+ #if BUILDFLAG(IS_ANDROID)
+   // `data_url_as_string` is saved in NavigationEntry but should only be used by
+   // main frames, because loadData* navigations can only happen on the main
+--- a/content/browser/renderer_host/navigation_request.cc
++++ b/content/browser/renderer_host/navigation_request.cc
+@@ -222,6 +222,8 @@
+ #include "third_party/blink/public/common/fenced_frame/redacted_fenced_frame_config.h"
+ #include "third_party/blink/public/common/frame/fenced_frame_sandbox_flags.h"
+ #include "third_party/blink/public/common/frame/frame_owner_element_type.h"
++#include "third_party/blink/public/common/global_privacy_control/global_privacy_control_util.h"
++#include "third_party/blink/public/common/loader/loader_constants.h"
+ #include "third_party/blink/public/common/navigation/navigation_params.h"
+ #include "third_party/blink/public/common/navigation/navigation_params_mojom_traits.h"
+ #include "third_party/blink/public/common/navigation/navigation_policy.h"
+@@ -405,7 +407,8 @@
+     const std::optional<url::Origin>& initiator_origin,
+     blink::mojom::Referrer* referrer,
+     FrameTreeNode* frame_tree_node,
+-    bool is_browser_initiated) {
++    bool is_browser_initiated,
++    bool global_privacy_control_at_navigation) {
+   if (!url.SchemeIsHTTPOrHTTPS()) {
+     return;
+   }
+@@ -414,8 +417,11 @@
+   bool is_history = NavigationTypeUtils::IsHistory(navigation_type);
+   RenderViewHostImpl* render_view_host =
+       frame_tree_node->current_frame_host()->render_view_host();
+-  const blink::RendererPreferences& render_prefs =
++  blink::RendererPreferences render_prefs =
+       render_view_host->GetDelegate()->GetRendererPrefs(render_view_host);
++  render_prefs.enable_global_privacy_control =
++      global_privacy_control_at_navigation;
++  headers->RemoveHeader(blink::kGlobalPrivacyControlHeader);
+   UpdateAdditionalHeadersForBrowserInitiatedRequest(
+       headers, browser_context, is_reload, render_prefs,
+       BrowserInitiatedRequestSource::kNavigation);
+@@ -1489,7 +1495,8 @@
+           /*internal_scroll_to_text_fragment=*/std::nullopt,
+           /*is_secure_context_root=*/false,
+           blink::mojom::ScriptInjectionPolicy::kNone,
+-          /*can_use_device_bound_session_js_api=*/false);
++          /*can_use_device_bound_session_js_api=*/false,
++          /*global_privacy_control_at_navigation=*/false);
+ #if !BUILDFLAG(IS_ANDROID)
+   CHECK(!GetContentClient()->browser()->IsInitialWebUIURL(common_params->url));
+ #endif
+@@ -1663,7 +1670,8 @@
+           /*internal_scroll_to_text_fragment=*/std::nullopt,
+           /*is_secure_context_root=*/false,
+           blink::mojom::ScriptInjectionPolicy::kNone,
+-          /*can_use_device_bound_session_js_api=*/false);
++          /*can_use_device_bound_session_js_api=*/false,
++          /*global_privacy_control_at_navigation=*/false);
+   blink::mojom::BeginNavigationParamsPtr begin_params =
+       blink::mojom::BeginNavigationParams::New();
+   std::unique_ptr<NavigationRequest> navigation_request(new NavigationRequest(
+@@ -2181,6 +2189,20 @@
+     CHECK_EQ(is_overriding_user_agent(), entry->GetIsOverridingUserAgent());
+   }
+ 
++  RenderFrameHostImpl* current_frame = frame_tree_node->current_frame_host();
++  RenderFrameHostImpl* top_frame = current_frame->GetOutermostMainFrame();
++  if (frame_tree_node->IsOutermostMainFrame() &&
++      !is_synchronous_renderer_commit) {
++    RenderViewHostImpl* view = current_frame->render_view_host();
++    commit_params_->global_privacy_control_at_navigation =
++        blink::IsGlobalPrivacyControlEnabled(
++            view->GetDelegate()->GetRendererPrefs(view)
++                .enable_global_privacy_control);
++  } else {
++    commit_params_->global_privacy_control_at_navigation =
++        top_frame->GlobalPrivacyControlAtNavigation();
++  }
++
+   net::HttpRequestHeaders headers;
+   // Only add specific headers when creating a NavigationRequest before the
+   // network request is made, not at commit time.
+@@ -2208,7 +2230,8 @@
+         controller->GetBrowserContext(), common_params_->method,
+         GetUserAgentOverride(), common_params_->initiator_origin,
+         common_params_->referrer.get(), frame_tree_node,
+-        commit_params_->is_browser_initiated);
++        commit_params_->is_browser_initiated,
++        commit_params_->global_privacy_control_at_navigation);
+ 
+     if (begin_params_->is_form_submission) {
+       // During form resubmit, `commit_params_->post_content_type` is populated
+--- a/content/browser/renderer_host/document_associated_data.h
++++ b/content/browser/renderer_host/document_associated_data.h
+@@ -244,6 +244,13 @@
+   }
+   void set_renderer_accessible_http_cache_write_enabled(bool enabled) {
+     renderer_accessible_http_cache_write_enabled_ = enabled;
++  }
++
++  bool global_privacy_control_at_navigation() const {
++    return global_privacy_control_at_navigation_;
++  }
++  void set_global_privacy_control_at_navigation(bool enabled) {
++    global_privacy_control_at_navigation_ = enabled;
+   }
+ 
+   bool can_use_device_bound_session_js_api() const {
+@@ -304,6 +311,7 @@
+   // upon navigation commit to the value sent to the renderer in
+   // CommitNavigationParams, so later checks see what the renderer got.
+   bool can_use_device_bound_session_js_api_ = false;
++  bool global_privacy_control_at_navigation_ = false;
+ 
+   // The ServiceWorkerClient associated with this committed document. Set upon
+   // navigation commit in TakeNewDocumentPropertiesFromNavigation().
+--- a/content/browser/renderer_host/render_frame_host_impl.h
++++ b/content/browser/renderer_host/render_frame_host_impl.h
+@@ -2218,6 +2218,10 @@
+     return document_associated_data_->can_use_device_bound_session_js_api();
+   }
+ 
++  bool GlobalPrivacyControlAtNavigation() const {
++    return document_associated_data_->global_privacy_control_at_navigation();
++  }
++
+   bool IsCredentialless() const override;
+ 
+   bool IsLastCrossDocumentNavigationStartedByUser() const override;
+--- a/content/browser/renderer_host/render_frame_host_impl.cc
++++ b/content/browser/renderer_host/render_frame_host_impl.cc
+@@ -17242,6 +17242,9 @@
+     document_associated_data_->set_renderer_accessible_http_cache_write_enabled(
+         !!navigation_request
+               ->GetNetworkIsolationKeyForRendererAccessibleHttpCache());
++    document_associated_data_->set_global_privacy_control_at_navigation(
++        navigation_request->commit_params()
++            .global_privacy_control_at_navigation);
+     document_associated_data_->set_can_use_device_bound_session_js_api(
+         navigation_request->commit_params()
+             .can_use_device_bound_session_js_api);
+--- a/third_party/blink/public/web/web_navigation_params.h
++++ b/third_party/blink/public/web/web_navigation_params.h
+@@ -672,6 +672,9 @@
+   // from CommitNavigationParams; false when the document commits without
+   // them.
+   bool can_use_device_bound_session_js_api = false;
++
++  // Reused for all requests and JavaScript reads by this document.
++  bool global_privacy_control_at_navigation = false;
+ };
+ 
+ }  // namespace blink
+--- a/third_party/blink/public/web/web_document_loader.h
++++ b/third_party/blink/public/web/web_document_loader.h
+@@ -70,6 +70,8 @@
+   // Returns the url corresponding to this load. It may also be a url
+   // specified by a redirect that was followed.
+   virtual WebURL GetUrl() const = 0;
++
++  virtual bool GlobalPrivacyControlAtNavigation() const = 0;
+ 
+   // Returns the http method of the request corresponding to this load.
+   virtual WebString HttpMethod() const = 0;
+--- a/third_party/blink/renderer/core/loader/document_loader.h
++++ b/third_party/blink/renderer/core/loader/document_loader.h
+@@ -169,6 +169,9 @@
+   // WebDocumentLoader overrides:
+   WebString OriginalReferrer() const override;
+   WebURL GetUrl() const override { return Url(); }
++  bool GlobalPrivacyControlAtNavigation() const override {
++    return global_privacy_control_at_navigation_;
++  }
+   WebString HttpMethod() const override;
+   WebString Referrer() const override { return GetReferrer(); }
+   bool HasUnreachableURL() const override {
+@@ -844,6 +847,7 @@
+   const KURL fallback_base_url_;
+   const bool loading_url_as_empty_document_ = false;
+   const bool is_static_data_ = false;
++  const bool global_privacy_control_at_navigation_;
+   CommitReason commit_reason_ = CommitReason::kRegular;
+   uint64_t main_resource_identifier_ = 0;
+   mojom::blink::ResourceTimingInfoPtr resource_timing_info_for_parent_;
+--- a/third_party/blink/renderer/core/loader/document_loader.cc
++++ b/third_party/blink/renderer/core/loader/document_loader.cc
+@@ -437,6 +437,7 @@
+   KURL fallback_base_url;
+   bool loading_url_as_empty_document;
+   bool is_static_data;
++  bool global_privacy_control_at_navigation;
+   CommitReason commit_reason;
+   uint64_t main_resource_identifier;
+   mojom::blink::ResourceTimingInfoPtr resource_timing_info_for_parent;
+@@ -618,6 +619,8 @@
+       loading_url_as_empty_document_(!params_->is_static_data &&
+                                      WillLoadUrlAsEmpty(url_)),
+       is_static_data_(params_->is_static_data),
++      global_privacy_control_at_navigation_(
++          params_->global_privacy_control_at_navigation),
+       ukm_source_id_(params_->document_ukm_source_id),
+       clock_(params_->tick_clock ? params_->tick_clock.get()
+                                  : base::DefaultTickClock::GetInstance()),
+@@ -798,6 +801,8 @@
+       last_navigation_had_transient_user_activation_;
+   params->is_browser_initiated = is_browser_initiated_;
+   params->was_discarded = was_discarded_;
++  params->global_privacy_control_at_navigation =
++      global_privacy_control_at_navigation_;
+   params->script_injection_policy = script_injection_policy_;
+   params->document_ukm_source_id = ukm_source_id_;
+   params->is_cross_site_cross_browsing_context_group =
+--- a/third_party/blink/renderer/core/loader/frame_loader.cc
++++ b/third_party/blink/renderer/core/loader/frame_loader.cc
+@@ -263,6 +263,12 @@
+   // Load the initial empty document:
+   auto navigation_params = std::make_unique<WebNavigationParams>();
+   navigation_params->url = KURL(g_empty_string);
++  if (auto* parent = DynamicTo<LocalFrame>(frame_->Tree().Parent())) {
++    if (DocumentLoader* loader = parent->Loader().GetDocumentLoader()) {
++      navigation_params->global_privacy_control_at_navigation =
++          loader->GlobalPrivacyControlAtNavigation();
++    }
++  }
+   if (!creator_base_url.IsEmpty()) {
+     navigation_params->fallback_base_url = creator_base_url;
+   }
+--- a/third_party/blink/renderer/core/frame/local_frame_client_impl.cc
++++ b/third_party/blink/renderer/core/frame/local_frame_client_impl.cc
+@@ -990,8 +990,8 @@
+ }
+ 
+ bool LocalFrameClientImpl::GlobalPrivacyControlEnabled() {
+-  const auto& prefs = web_frame_->View()->GetRendererPreferences();
+-  return prefs.enable_global_privacy_control;
++  const auto* loader = web_frame_->GetFrame()->Loader().GetDocumentLoader();
++  return loader && loader->GlobalPrivacyControlAtNavigation();
+ }
+ 
+ // Called when the FrameLoader goes into a state in which a new page load
+--- a/content/renderer/render_frame_impl.cc
++++ b/content/renderer/render_frame_impl.cc
+@@ -507,6 +507,8 @@
+   // committed (as that is the same as the original URL).
+   const bool should_use_original_url = !commit_params.redirect_params.empty() &&
+                                        !commit_params.original_url.is_empty();
++  navigation_params->global_privacy_control_at_navigation =
++      commit_params.global_privacy_control_at_navigation;
+   navigation_params->url =
+       should_use_original_url ? commit_params.original_url : common_params.url;
+   navigation_params->http_method = WebString::FromAscii(
+@@ -3650,6 +3652,11 @@
+   GetWebView()->RegisterRendererPreferenceWatcher(
+       watcher_receiver.InitWithNewPipeAndPassRemote());
+ 
++  blink::RendererPreferences worker_preferences =
++      GetWebView()->GetRendererPreferences();
++  worker_preferences.enable_global_privacy_control =
++      frame_->GetDocumentLoader()->GlobalPrivacyControlAtNavigation();
++
+   mojo::PendingRemote<blink::mojom::ResourceLoadInfoNotifier>
+       pending_resource_load_info_notifier;
+   resource_load_info_notifier_receivers_.Add(
+@@ -3670,7 +3677,7 @@
+   scoped_refptr<blink::WebDedicatedOrSharedWorkerGlobalScopeContext>
+       web_dedicated_or_shared_worker_global_scope_context =
+           blink::WebDedicatedOrSharedWorkerGlobalScopeContext::Create(
+-              provider->context(), GetWebView()->GetRendererPreferences(),
++              provider->context(), worker_preferences,
+               std::move(watcher_receiver), GetLoaderFactoryBundle()->Clone(),
+               GetLoaderFactoryBundle()->Clone(),
+               /*pending_subresource_loader_updater=*/mojo::NullReceiver(),
+@@ -3701,6 +3708,11 @@
+   GetWebView()->RegisterRendererPreferenceWatcher(
+       watcher_receiver.InitWithNewPipeAndPassRemote());
+ 
++  blink::RendererPreferences worker_preferences =
++      GetWebView()->GetRendererPreferences();
++  worker_preferences.enable_global_privacy_control =
++      frame_->GetDocumentLoader()->GlobalPrivacyControlAtNavigation();
++
+   mojo::PendingRemote<blink::mojom::ResourceLoadInfoNotifier>
+       pending_resource_load_info_notifier;
+   resource_load_info_notifier_receivers_.Add(
+@@ -3712,8 +3724,7 @@
+       web_dedicated_or_shared_worker_global_scope_context =
+           static_cast<DedicatedWorkerHostFactoryClient*>(factory_client)
+               ->CreateWorkerGlobalScopeContext(
+-                  GetWebView()->GetRendererPreferences(),
+-                  std::move(watcher_receiver),
++                  worker_preferences, std::move(watcher_receiver),
+                   std::move(pending_resource_load_info_notifier));
+ 
+   web_dedicated_or_shared_worker_global_scope_context->SetAncestorFrameToken(
+@@ -4684,10 +4695,11 @@
+     request.SetHttpHeaderField(
+         blink::WebString::FromUtf8(blink::kDoNotTrackHeader), "1");
+   }
+-  if (blink::IsGlobalPrivacyControlEnabled(
+-          GetWebView()
+-              ->GetRendererPreferences()
+-              .enable_global_privacy_control)) {
++  // The browser chooses GPC for document navigations. Use the committed
++  // document's snapshot for requests made by that document.
++  const auto* loader = frame_->GetDocumentLoader();
++  if (request.GetMode() != network::mojom::RequestMode::kNavigate &&
++      loader && loader->GlobalPrivacyControlAtNavigation()) {
+     request.SetHttpHeaderField(
+         blink::WebString::FromUtf8(blink::kGlobalPrivacyControlHeader), "1");
+     blink::MaybeRecordGlobalPrivacyControlSourceMetric(
+@@ -4947,11 +4959,7 @@
+                                  context->GetMicrotaskQueue(),
+                                  v8::MicrotasksScope::kDoNotRunMicrotasks);
+   if (world_id == ISOLATED_WORLD_ID_GLOBAL) {
+-    blink::WebV8Features::EnableGlobalPrivacyControl(
+-        context, blink::IsGlobalPrivacyControlEnabled(
+-                     GetWebView()
+-                         ->GetRendererPreferences()
+-                         .enable_global_privacy_control));
++    blink::WebV8Features::EnableGlobalPrivacyControl(context, true);
+   }
+ 
+   if ((enable_mojo_js_bindings_ ||
+--- a/content/browser/worker_host/worker_script_fetcher.cc
++++ b/content/browser/worker_host/worker_script_fetcher.cc
+@@ -105,7 +105,8 @@
+ // TODO(nhiroki): Align this function with AddAdditionalRequestHeaders() in
+ // navigation_request.cc, FrameFetchContext, and WorkerFetchContext.
+ void AddAdditionalRequestHeaders(network::ResourceRequest* resource_request,
+-                                 BrowserContext* browser_context) {
++                                 BrowserContext* browser_context,
++                                 bool global_privacy_control_at_navigation) {
+   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M160);
+ 
+   // TODO(nhiroki): Return early when the request is neither HTTP nor HTTPS
+@@ -120,6 +121,8 @@
+   blink::RendererPreferences renderer_preferences;
+   UpdateRendererPreferencesForWorkerHelper(browser_context,
+                                            &renderer_preferences);
++  renderer_preferences.enable_global_privacy_control =
++      global_privacy_control_at_navigation;
+   UpdateAdditionalHeadersForBrowserInitiatedRequest(
+       &resource_request->headers, browser_context,
+       /*should_update_existing_headers=*/false, renderer_preferences,
+@@ -405,7 +408,10 @@
+       outside_fetch_client_settings_object->insecure_requests_policy ==
+       blink::mojom::InsecureRequestsPolicy::kUpgrade;
+ 
+-  AddAdditionalRequestHeaders(resource_request.get(), browser_context);
++  AddAdditionalRequestHeaders(
++      resource_request.get(), browser_context,
++      ancestor_render_frame_host.GetOutermostMainFrame()
++          ->GlobalPrivacyControlAtNavigation());
+ 
+   // Notify that the request for fetching the main worker script is about to
+   // start to DevTools. It fires `Network.onRequestWillBeSent` event. For
+--- a/content/browser/worker_host/shared_worker_service_impl.cc
++++ b/content/browser/worker_host/shared_worker_service_impl.cc
+@@ -634,6 +634,8 @@
+       creator.GetNetworkRestrictionsID(), host->creator_policies().Clone(),
+       base::BindOnce(&SharedWorkerServiceImpl::StartWorker,
+                      weak_factory_.GetWeakPtr(), weak_host, message_port,
++                     creator.GetOutermostMainFrame()
++                         ->GlobalPrivacyControlAtNavigation(),
+                      std::move(cloned_outside_fetch_client_settings_object),
+                      std::move(outside_settings_reporter)));
+ 
+@@ -647,6 +649,7 @@
+ void SharedWorkerServiceImpl::StartWorker(
+     base::WeakPtr<SharedWorkerHost> host,
+     const blink::MessagePortChannel& message_port,
++    bool global_privacy_control_at_navigation,
+     blink::mojom::FetchClientSettingsObjectPtr
+         outside_fetch_client_settings_object,
+     mojo::PendingRemote<blink::mojom::OutsideContextCSPViolationReporter>
+@@ -707,7 +710,8 @@
+   host->Start(std::move(factory),
+               std::move(outside_fetch_client_settings_object),
+               std::move(outside_settings_reporter),
+-              GetContentClient()->browser(), std::move(*result));
++              GetContentClient()->browser(), std::move(*result),
++              global_privacy_control_at_navigation);
+   for (Observer& observer : observers_) {
+     observer.OnFinalResponseURLDetermined(host->token(), final_response_url);
+   }
+--- a/content/browser/worker_host/shared_worker_service_impl.h
++++ b/content/browser/worker_host/shared_worker_service_impl.h
+@@ -155,6 +155,7 @@
+   void StartWorker(
+       base::WeakPtr<SharedWorkerHost> host,
+       const blink::MessagePortChannel& message_port,
++      bool global_privacy_control_at_navigation,
+       blink::mojom::FetchClientSettingsObjectPtr
+           outside_fetch_client_settings_object,
+       mojo::PendingRemote<blink::mojom::OutsideContextCSPViolationReporter>
+--- a/content/browser/worker_host/shared_worker_host.cc
++++ b/content/browser/worker_host/shared_worker_host.cc
+@@ -255,7 +255,8 @@
+     mojo::PendingRemote<blink::mojom::OutsideContextCSPViolationReporter>
+         outside_settings_reporter,
+     ContentBrowserClient* client,
+-    WorkerScriptFetcherResult result) {
++    WorkerScriptFetcherResult result,
++    bool global_privacy_control_at_navigation) {
+   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M160);
+   CHECK(!started_, base::NotFatalUntil::M160);
+   CHECK(result.main_script_load_params, base::NotFatalUntil::M160);
+@@ -376,6 +377,8 @@
+   auto renderer_preferences = blink::RendererPreferences();
+   UpdateRendererPreferencesForWorkerHelper(
+       GetProcessHost()->GetBrowserContext(), &renderer_preferences);
++  renderer_preferences.enable_global_privacy_control =
++      global_privacy_control_at_navigation;
+ 
+   // Create a RendererPreferenceWatcher to observe updates in the preferences.
+   mojo::PendingRemote<blink::mojom::RendererPreferenceWatcher> watcher_remote;
+--- a/content/browser/worker_host/shared_worker_host.h
++++ b/content/browser/worker_host/shared_worker_host.h
+@@ -131,7 +131,8 @@
+       mojo::PendingRemote<blink::mojom::OutsideContextCSPViolationReporter>
+           outside_settings_reporter,
+       ContentBrowserClient* client,
+-      WorkerScriptFetcherResult result);
++      WorkerScriptFetcherResult result,
++      bool global_privacy_control_at_navigation);
+ 
+   void AllowFileSystem(const GURL& url,
+                        base::OnceCallback<void(bool)> callback);
+--- a/third_party/blink/renderer/platform/loader/fetch/url_loader/dedicated_or_shared_worker_global_scope_context_impl.cc
++++ b/third_party/blink/renderer/platform/loader/fetch/url_loader/dedicated_or_shared_worker_global_scope_context_impl.cc
+@@ -630,7 +630,10 @@
+       renderer_preferences_.accept_languages != new_prefs.accept_languages) {
+     accept_languages_watcher->NotifyUpdate();
+   }
++  const bool global_privacy_control =
++      renderer_preferences_.enable_global_privacy_control;
+   renderer_preferences_ = new_prefs;
++  renderer_preferences_.enable_global_privacy_control = global_privacy_control;
+   for (auto& watcher : child_preference_watchers_) {
+     watcher->NotifyUpdate(new_prefs);
+   }
+--- a/third_party/blink/renderer/bindings/core/v8/worker_or_worklet_script_controller.cc
++++ b/third_party/blink/renderer/bindings/core/v8/worker_or_worklet_script_controller.cc
+@@ -35,7 +35,6 @@
+ 
+ #include "base/debug/crash_logging.h"
+ #include "base/notreached.h"
+-#include "third_party/blink/public/common/global_privacy_control/global_privacy_control_util.h"
+ #include "third_party/blink/public/mojom/origin_trials/origin_trial_feature.mojom-blink.h"
+ #include "third_party/blink/public/platform/platform.h"
+ #include "third_party/blink/renderer/bindings/core/v8/script_state_impl.h"
+@@ -268,8 +267,7 @@
+   ContextFeatureSettings::From(
+       global_scope_.Get(),
+       ContextFeatureSettings::CreationMode::kCreateIfNotExists)
+-      ->EnableGlobalPrivacyControl(IsGlobalPrivacyControlEnabled(
+-          global_scope_->GlobalPrivacyControlEnabled()));
++      ->EnableGlobalPrivacyControl(true);
+ 
+   V8PerContextData* per_context_data = script_state_->PerContextData();
+   std::ignore =
+--- a/content/browser/worker_host/shared_worker_host_unittest.cc
++++ b/content/browser/worker_host/shared_worker_host_unittest.cc
+@@ -193,7 +193,8 @@
+         /*outside_settings_reporter=*/mojo::NullRemote(), &client,
+         WorkerScriptFetcherResult(std::move(subresource_loader_factories),
+                                   std::move(main_script_load_params),
+-                                  std::move(policies), final_response_url));
++                                  std::move(policies), final_response_url),
++        /*global_privacy_control_at_navigation=*/false);
+   }
+ 
+   MessagePortChannel AddClient(
+--- a/third_party/blink/renderer/modules/service_worker/web_service_worker_fetch_context_impl.cc
++++ b/third_party/blink/renderer/modules/service_worker/web_service_worker_fetch_context_impl.cc
+@@ -153,7 +153,10 @@
+   if (renderer_preferences_.enable_do_not_track) {
+     request.SetHttpHeaderField(WebString::FromUtf8(kDoNotTrackHeader), "1");
+   }
+-  if (IsGlobalPrivacyControlEnabled(
++  // Forwarded client requests already carry the document's GPC snapshot.
++  // A service worker's own requests use the profile preference.
++  if (request.GetFetchWindowId().is_empty() &&
++      IsGlobalPrivacyControlEnabled(
+           renderer_preferences_.enable_global_privacy_control)) {
+     request.SetHttpHeaderField(WebString::FromUtf8(kGlobalPrivacyControlHeader),
+                                "1");
+--- a/content/browser/preloading/prefetch/prefetch_url_loader_interceptor.h
++++ b/content/browser/preloading/prefetch/prefetch_url_loader_interceptor.h
+@@ -68,6 +68,7 @@
+ 
+   void OnGetPrefetchComplete(const GURL& url,
+                              const std::optional<url::Origin>& top_frame_origin,
++                             bool sends_gpc,
+                              PrefetchServingHandle serving_handle);
+ 
+   // Matches prefetches only if its final PrefetchServiceWorkerState is
+--- a/content/browser/preloading/prefetch/prefetch_url_loader_interceptor.cc
++++ b/content/browser/preloading/prefetch/prefetch_url_loader_interceptor.cc
+@@ -22,6 +22,7 @@
+ #include "content/public/browser/web_contents.h"
+ #include "services/network/public/cpp/resource_request.h"
+ #include "services/network/public/cpp/single_request_url_loader_factory.h"
++#include "third_party/blink/public/common/loader/loader_constants.h"
+ 
+ namespace content {
+ namespace {
+@@ -167,6 +168,8 @@
+     return;
+   }
+ 
++  const bool sends_gpc = tentative_resource_request.headers.HasHeader(
++      blink::kGlobalPrivacyControlHeader);
+   if (redirect_serving_handle_ &&
+       redirect_serving_handle_.DoesCurrentURLToServeMatch(
+           tentative_resource_request.url)) {
+@@ -193,7 +196,8 @@
+                   tentative_resource_request.url,
+                   ServiceWorkerMainResourceHandle::
+                       TopFrameOriginForInitializeForRequest(
+-                          tentative_resource_request)));
++                          tentative_resource_request),
++                  sends_gpc));
+       return;
+     }
+   }
+@@ -225,7 +229,8 @@
+ 
+                      ServiceWorkerMainResourceHandle::
+                          TopFrameOriginForInitializeForRequest(
+-                             tentative_resource_request)));
++                             tentative_resource_request),
++                     sends_gpc));
+ }
+ 
+ void PrefetchURLLoaderInterceptor::GetPrefetch(
+@@ -251,6 +256,7 @@
+ void PrefetchURLLoaderInterceptor::OnGetPrefetchComplete(
+     const GURL& url,
+     const std::optional<url::Origin>& top_frame_origin,
++    bool sends_gpc,
+     PrefetchServingHandle serving_handle) {
+   TRACE_EVENT_BEGIN("loading",
+                     "PrefetchURLLoaderInterceptor::OnGetPrefetchComplete",
+@@ -259,8 +265,15 @@
+   PrefetchRequestHandler request_handler;
+   base::WeakPtr<ServiceWorkerClient> client_for_prefetch;
+   if (serving_handle) {
+-    std::tie(request_handler, client_for_prefetch) =
+-        serving_handle.CreateRequestHandler();
++    const auto* request =
++        serving_handle.GetPrefetchContainer()->GetResourceRequest();
++    const bool prefetch_sent_gpc =
++        request && request->headers.HasHeader(blink::kGlobalPrivacyControlHeader);
++    // The preference may have changed between prefetch and navigation.
++    if (prefetch_sent_gpc == sends_gpc) {
++      std::tie(request_handler, client_for_prefetch) =
++          serving_handle.CreateRequestHandler();
++    }
+   }
+ 
+   if (expected_service_worker_state_ ==

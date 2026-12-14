@@ -1,0 +1,22 @@
+--- a/chrome/app/helper-alerts-Info.plist
++++ b/chrome/app/helper-alerts-Info.plist
+@@ -3,6 +3,10 @@
+ <plist version="1.0">
+ <dict>
+ 	<key>CFBundleIdentifier</key>
+ 	<string>${CHROMIUM_BUNDLE_ID}.framework.AlertNotificationService</string>
++	<key>CFBundleDisplayName</key>
++	<string>ph</string>
++	<key>CFBundleName</key>
++	<string>ph</string>
+ 	<key>CFBundleIconFile</key>
+ 	<string>app.icns</string>
+--- a/chrome/app/helper-alerts-InfoPlist.strings
++++ b/chrome/app/helper-alerts-InfoPlist.strings
+@@ -4,5 +4,5 @@
+ <dict>
+ 	<key>CFBundleDisplayName</key>
+-	<string>${CHROMIUM_FULL_NAME}</string>
++	<string>ph</string>
+ </dict>
+ </plist>

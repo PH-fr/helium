@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { setTimeout as pause } from 'node:timers/promises'
 import { connectBrowserPipe } from './ph_browser_cdp.mjs'
+import { checkGlobalPrivacyControl } from './check_ph_gpc.mjs'
 
 const binary = resolve(process.argv[2] ?? (process.platform === 'win32'
   ? 'build/src/out/Default/chrome.exe'
@@ -168,3 +169,5 @@ try {
   }
   await rm(profile, { recursive: true, force: true })
 }
+
+if (!process.exitCode) await checkGlobalPrivacyControl(binary)

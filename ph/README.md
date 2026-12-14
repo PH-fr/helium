@@ -33,6 +33,11 @@ Lancer `he build` puis `he run-demo` pour le portail local. Les commandes
 `he activation-test` et `he cyber-demo` utilisent des profils distincts.
 Le test de démarrage commun est `node helium-chromium/ph/check_ph_browser.mjs
 <exécutable>` depuis le dépôt de packaging.
+Il vérifie aussi le signal GPC sur un serveur HTTPS local avec des profils
+jetables. Pour rejouer uniquement ce contrôle, lancer
+`node helium-chromium/ph/check_ph_gpc.mjs <exécutable>`.
+Un deuxième exécutable permet de vérifier qu’une mise à jour conserve le choix
+de désactiver GPC sur un profil créé avec cette version précédente.
 
 Compiler et exécuter `ph_activation_unittests` sur les deux plateformes.
 Sur macOS, la passerelle Laravel se lance avec

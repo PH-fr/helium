@@ -1,0 +1,26 @@
+--- a/chrome/browser/profiles/profile_manager.cc
++++ b/chrome/browser/profiles/profile_manager.cc
+@@ -1279,6 +1279,23 @@
+       avatar_index = entry->GetAvatarIconIndex();
+       profile_name = base::UTF16ToUTF8(entry->GetLocalProfileName());
+       supervised_user_id = entry->GetSupervisedUserId();
++#if !BUILDFLAG(IS_CHROMEOS) && !BUILDFLAG(IS_ANDROID)
++      // ph used the Helium default profile name in earlier builds.
++      PrefService* profile_prefs = profile->GetPrefs();
++      if (entry->IsUsingDefaultName() &&
++          profile_prefs->GetBoolean(prefs::kProfileUsingDefaultName)) {
++        const bool legacy_name = profile_name.contains("Helium");
++        if (legacy_name) {
++          const std::u16string updated_name = storage.ChooseNameForNewProfile();
++          entry->SetLocalProfileName(updated_name, /*is_default_name=*/true);
++          profile_name = base::UTF16ToUTF8(updated_name);
++        }
++        if (legacy_name ||
++            profile_prefs->GetString(prefs::kProfileName).contains("Helium")) {
++          profile_prefs->SetString(prefs::kProfileName, profile_name);
++        }
++      }
++#endif
+     } else {
+       avatar_index = profiles::GetPlaceholderAvatarIndex();
+ #if !BUILDFLAG(IS_CHROMEOS) && !BUILDFLAG(IS_ANDROID)

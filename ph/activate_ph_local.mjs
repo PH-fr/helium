@@ -1,10 +1,11 @@
 import { execFileSync, spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { createWriteStream } from 'node:fs'
-import { mkdir, readFile } from 'node:fs/promises'
+import { access, mkdir, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { Writable } from 'node:stream'
+import { pathToFileURL } from 'node:url'
 import { setTimeout as pause } from 'node:timers/promises'
 import { connectBrowserPipe } from './ph_browser_cdp.mjs'
 
@@ -108,9 +109,23 @@ async function openHome(send, usesSimulatedSms) {
 
 let server
 let browser
+let protection
 function stop() {
+  void protection?.close().catch(error => console.error(error.message))
   browser?.kill()
   server?.kill()
+}
+
+async function startProtections(send, tokenFile) {
+  const runner = join(project, 'tests/Integration/cyber-demo/normal-profile-protections.mjs')
+  try {
+    await access(runner)
+  } catch (error) {
+    if (error.code === 'ENOENT') return
+    throw error
+  }
+  const { startNormalProfileProtections } = await import(pathToFileURL(runner))
+  protection = await startNormalProfileProtections(send, tokenFile)
 }
 
 async function localServerReady() {
@@ -145,7 +160,7 @@ try {
     throw error
   }))
   const enrolled = state.ph?.activation?.installation?.status === 2
-  const { root, usesSimulatedSms } = JSON.parse(php('-r', `
+  const { root, usesSimulatedSms, protectionTokenFile } = JSON.parse(php('-r', `
     require 'vendor/autoload.php';
     $app = require 'bootstrap/app.php';
     $app->make(Illuminate\\Contracts\\Console\\Kernel::class)->bootstrap();
@@ -168,7 +183,11 @@ try {
       fwrite(STDERR, "Configurer BROWSER_CONFIGURATION_ROOT et la signature du portail dans le .env local de ph.fr.\\n");
       exit(1);
     }
-    echo json_encode(['root' => $root, 'usesSimulatedSms' => config('browser_devices.sms') === 'test'], JSON_THROW_ON_ERROR);
+    echo json_encode([
+      'root' => $root,
+      'usesSimulatedSms' => config('browser_devices.sms') === 'test',
+      'protectionTokenFile' => storage_path('framework/ph-normal-protection-token'),
+    ], JSON_THROW_ON_ERROR);
   `, enrolled ? 'enrolled' : 'new'))
 
   try {
@@ -185,10 +204,12 @@ try {
     '--disable-features=DialMediaRouteProvider', '--remote-debugging-pipe'],
   { stdio: ['ignore', 'ignore', 'inherit', 'pipe', 'pipe'] })
   const exited = once(browser, 'exit')
-  await Promise.race([openHome(connectBrowserPipe(browser), usesSimulatedSms), exited.then(() => {
+  const send = connectBrowserPipe(browser, event => protection?.event(event))
+  await Promise.race([openHome(send, usesSimulatedSms), exited.then(() => {
     throw new Error('Le navigateur s’est fermé pendant l’activation locale.')
   })])
   console.log('L’accueil embarqué de pH est ouvert.')
+  await startProtections(send, protectionTokenFile).catch(error => console.error('Tests du profil normal : ' + error.message))
   await exited
 } catch (error) {
   console.error(error.message)
