@@ -373,7 +373,9 @@ std::optional<Configuration> VerifyConfiguration(
     return std::nullopt;
   }
   auto config = ReadJson(signed_document->payload);
-  if (!config || config->size() != 10 || config->FindInt("schema_version") != 1 ||
+  const auto* dns = config ? config->FindDict("dns") : nullptr;
+  if (!config || config->size() != (dns ? 11u : 10u) ||
+      config->FindInt("schema_version") != 1 ||
       Text(*config, "aud") != installation ||
       config->FindInt("keyset_version") != keyset_version) {
     return std::nullopt;
@@ -400,6 +402,23 @@ std::optional<Configuration> VerifyConfiguration(
     }
   }
 
+  if (dns) {
+    const auto* value = dns->Find("template");
+    if (dns->size() != 2 || dns->FindInt("version").value_or(-1) < 0 ||
+        !value || (!value->is_none() && !value->is_string())) {
+      return std::nullopt;
+    }
+    if (const auto* uri = value->GetIfString()) {
+      GURL url(uri->substr(0, uri->find('{')));
+      if (uri->size() > 255 || !url.is_valid() || !url.SchemeIs("https") ||
+          !url.has_host() || url.has_username() || url.has_password() ||
+          url.has_query() || url.has_ref() || url.HostIsIPAddress() ||
+          uri->find_first_of(" \t\r\n") != std::string::npos ||
+          (uri->find('{') != std::string::npos && !uri->ends_with("{?dns}"))) {
+        return std::nullopt;
+      }
+    }
+  }
   const std::string hash =
       crypto::SHA256HashString(std::string(manifest) + '\n' + std::string(document));
   return Configuration{version, keyset_version, std::string(revision),
@@ -410,7 +429,8 @@ std::optional<Configuration> VerifyConfiguration(
                            .Set("revision", revision)
                            .Set("pharmacy", pharmacy->Clone())
                            .Set("groups", groups->Clone())
-                           .Set("dashboard", dashboard->Clone())};
+                           .Set("dashboard", dashboard->Clone()),
+                       dns ? dns->Clone() : base::DictValue()};
 }
 
 }  // namespace ph_activation

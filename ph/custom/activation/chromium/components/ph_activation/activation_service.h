@@ -69,6 +69,9 @@ class ActivationService {
   static void Shutdown();
 
   bool ShouldShowOnStartup() const;
+  using DnsConfigurationCallback =
+      base::RepeatingCallback<base::DictValue(const std::string&, bool)>;
+  void SetDnsConfigurationCallback(DnsConfigurationCallback callback);
   base::DictValue GetState() const;
   base::DictValue GetHomeState() const;
   GURL GetPresentationUrl() const;
@@ -180,6 +183,9 @@ class ActivationService {
   void FinishConfigurationSync(bool success, base::TimeDelta retry = {});
   void ScheduleConfigurationExpiry();
   void ClearConfiguration();
+  base::DictValue UpdateBrowserDns();
+  DnsConfigurationCallback dns_configuration_callback_;
+  bool dns_reporting_supported_ = false;
   void RefreshFailed(Response response);
   bool HandleRevocation(const Response& response);
   void ScheduleRefresh(base::TimeDelta delay);

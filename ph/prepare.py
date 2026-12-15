@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parent
 CUSTOM = ROOT / 'custom'
 PORTAL_FILES = ('home.css', 'home.js', 'public-sans.woff2')
 COMMON_PATCHES = (
-    'webui.patch', 'activation/activation.patch', 'ghostery-lab.patch',
+    'webui.patch', 'activation/activation.patch', 'activation/dns-management.patch', 'ghostery-lab.patch',
     'vaultwarden-lab.patch', 'downloads.patch', 'sidebar.patch',
     'ph-navigation.patch', 'home-url.patch', 'cyber-demo.patch',
     'safe-search.patch',

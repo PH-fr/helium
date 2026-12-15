@@ -1304,6 +1304,10 @@ void ActivationService::OnIdentity(Response response) {
     ClearSidebar();
   }
   const auto* capabilities = response.json.FindList("capabilities");
+  dns_reporting_supported_ = capabilities &&
+      std::ranges::any_of(*capabilities, [](const auto& value) {
+        return value.is_string() && value.GetString() == "dns-over-https";
+      });
   sidebar_supported_ = pharmacy_id && capabilities &&
       std::ranges::any_of(*capabilities, [](const auto& value) {
         return value.is_string() && value.GetString() == "sidebar:read";
@@ -1326,6 +1330,30 @@ void ActivationService::OnIdentity(Response response) {
   SendHeartbeat();
 }
 
+void ActivationService::SetDnsConfigurationCallback(
+    DnsConfigurationCallback callback) {
+  dns_configuration_callback_ = std::move(callback);
+}
+
+base::DictValue ActivationService::UpdateBrowserDns() {
+  if (demo_ || !dns_configuration_callback_) {
+    return {};
+  }
+  const auto* dns = configuration_ ? &configuration_->dns : nullptr;
+  const auto* selected = dns ? dns->FindString("template") : nullptr;
+  const bool valid = configuration_ && configuration_->expires > base::Time::Now();
+  auto report = dns_configuration_callback_.Run(
+      selected && valid ? *selected : "", selected != nullptr);
+  const bool applied = report.FindBool("applied").value_or(false);
+  report.Remove("applied");
+  if (dns && valid && applied) {
+    if (auto version = dns->FindInt("version")) {
+      report.Set("version", *version);
+    }
+  }
+  return report;
+}
+
 void ActivationService::SendHeartbeat() {
 #if defined(ARCH_CPU_ARM64)
   constexpr char architecture[] = "arm64";
@@ -1334,18 +1362,29 @@ void ActivationService::SendHeartbeat() {
 #else
   constexpr char architecture[] = "other";
 #endif
-  Request(Endpoint::kHeartbeat,
-          base::DictValue()
-              .Set("os", "macos")
-              .Set("architecture", architecture)
-              .Set("channel", "stable")
-              .Set("ghostery", "unknown")
-              .Set("versions",
-                   base::DictValue()
-                       .Set("browser", version_info::GetHeliumVersionNumber())
-                       .Set("chromium", version_info::GetVersionNumber())
-                       .Set("portal", "2.0.0")),
-          {},
+#if BUILDFLAG(IS_WIN)
+  constexpr char os[] = "windows";
+#else
+  constexpr char os[] = "macos";
+#endif
+  auto heartbeat =
+      base::DictValue()
+          .Set("os", os)
+          .Set("architecture", architecture)
+          .Set("channel", "stable")
+          .Set("ghostery", "unknown")
+          .Set("versions",
+               base::DictValue()
+                   .Set("browser", version_info::GetHeliumVersionNumber())
+                   .Set("chromium", version_info::GetVersionNumber())
+                   .Set("portal", "2.0.0"));
+  if (dns_reporting_supported_) {
+    auto dns = UpdateBrowserDns();
+    if (!dns.empty()) {
+      heartbeat.Set("dns", std::move(dns));
+    }
+  }
+  Request(Endpoint::kHeartbeat, std::move(heartbeat), {},
           base::BindOnce(&ActivationService::OnHeartbeat, weak_.GetWeakPtr()));
 }
 
@@ -1430,6 +1469,7 @@ void ActivationService::ConfigurationLoaded(std::optional<Configuration> cached)
     return;
   }
   configuration_ = std::make_unique<Configuration>(std::move(*cached));
+  UpdateBrowserDns();
   ScheduleConfigurationExpiry();
   changes_.Notify();
 }
@@ -1440,6 +1480,7 @@ void ActivationService::ConfigurationWritten(Configuration next, bool written) {
     return;
   }
   configuration_ = std::make_unique<Configuration>(std::move(next));
+  UpdateBrowserDns();
   ScheduleConfigurationExpiry();
   ConfigurationCommitted();
 }
@@ -1486,7 +1527,10 @@ void ActivationService::ScheduleConfigurationExpiry() {
   if (!delay.is_zero()) {
     configuration_expiry_.Start(
         FROM_HERE, delay,
-        base::BindOnce([](ActivationService* service) { service->changes_.Notify(); },
+        base::BindOnce([](ActivationService* service) {
+          service->UpdateBrowserDns();
+          service->changes_.Notify();
+        },
                        base::Unretained(this)));
   }
 }
@@ -1494,6 +1538,7 @@ void ActivationService::ScheduleConfigurationExpiry() {
 void ActivationService::ClearConfiguration() {
   configuration_expiry_.Stop();
   configuration_.reset();
+  UpdateBrowserDns();
   configuration_backoff_.Reset();
   acknowledged_configuration_ = 0;
   next_configuration_sync_ = base::TimeTicks();
@@ -1635,6 +1680,12 @@ void ActivationService::Send(Endpoint endpoint, std::string body,
   request->redirect_mode = network::mojom::RedirectMode::kError;
   request->load_flags = net::LOAD_BYPASS_CACHE | net::LOAD_DISABLE_CACHE;
   request->headers.SetHeader("Accept", "application/json");
+  // Keep the authenticated control API reachable if the published DNS fails.
+  // This setting is scoped to these browser-process requests.
+  if (configuration_ && configuration_->dns.FindString("template")) {
+    request->trusted_params.emplace();
+    request->trusted_params->disable_secure_dns = true;
+  }
   if (endpoint == Endpoint::kAppCatalog) {
     request->headers.SetHeader("X-Ph-App-Catalog", "3");
   } else if (sidebar) {
@@ -1642,8 +1693,11 @@ void ActivationService::Send(Endpoint endpoint, std::string body,
   }
   if (endpoint == Endpoint::kConfiguration) {
     request->headers.SetHeader("X-Ph-Portal-Schema", "2");
-    request->headers.SetHeader("X-Ph-Portal-Features",
-                               "announcement-readings, shared-widgets");
+    request->headers.SetHeader(
+        "X-Ph-Portal-Features",
+        dns_configuration_callback_ && !demo_
+            ? "announcement-readings, shared-widgets, dns-over-https"
+            : "announcement-readings, shared-widgets");
   }
   if (endpoint == Endpoint::kConfiguration && configuration_ &&
       configuration_->expires > base::Time::Now()) {

@@ -22,6 +22,7 @@ struct Configuration {
   base::Time issued;
   base::Time expires;
   base::DictValue home;
+  base::DictValue dns;
 };
 
 // Verifies signatures and the document itself. Keeping time checks separate

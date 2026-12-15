@@ -1,0 +1,15 @@
+--- a/chrome/browser/chrome_browser_main.cc
++++ b/chrome/browser/chrome_browser_main.cc
+@@ -59,4 +59,5 @@
+ 
+ #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
++#include "chrome/browser/ph_dns_config.h"
+ #include "components/ph_activation/activation_service.h"
+ #include "content/public/browser/page_navigator.h"
+@@ -1764,4 +1765,6 @@
+       }),
+       user_data_dir_.AppendASCII("ph-configuration.json"));
++  ph_activation::ActivationService::Get()->SetDnsConfigurationCallback(
++      base::BindRepeating(&ph_activation::ApplyBrowserDns));
+ #endif
+   for (auto& chrome_extra_part : chrome_extra_parts_) {
