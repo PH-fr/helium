@@ -107,6 +107,8 @@ class ActivationService {
   using SidebarReply = base::OnceCallback<void(std::optional<base::DictValue>)>;
   void FetchAppCatalog(SidebarReply reply);
   void UpdateSidebarApp(std::string app_id, bool add, SidebarReply reply);
+  bool HasTeamVault() const;
+  void FetchTeamLogins(const GURL& site, std::string item_id, SidebarReply reply);
 
   struct DomainReputation {
     enum class Classification {
@@ -144,7 +146,8 @@ class ActivationService {
     kSidebar,
     kAppCatalog,
     kAppCatalogV2,
-    kUpdateSidebar
+    kUpdateSidebar,
+    kTeamLogins,
   };
   struct Response {
     int status = 0;

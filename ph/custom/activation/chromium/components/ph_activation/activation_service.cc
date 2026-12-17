@@ -363,7 +363,9 @@ bool ValidCatalog(const base::DictValue& catalog) {
 
 bool ValidSidebar(const base::DictValue& sidebar) {
   const auto pharmacy = Read(sidebar, "pharmacy_id");
-  return sidebar.size() == 3 && !pharmacy.empty() && pharmacy.size() <= 20 &&
+  const bool valid_shape = sidebar.size() == 3 ||
+      (sidebar.size() == 4 && sidebar.FindBool("team_vault").has_value());
+  return valid_shape && !pharmacy.empty() && pharmacy.size() <= 20 &&
          Digits(pharmacy) && SidebarEntries(sidebar.FindList("services"), true) &&
          SidebarEntries(sidebar.FindList("apps"), false);
 }
@@ -812,7 +814,8 @@ bool ActivationService::HasSidebar() const {
 bool ActivationService::IsSidebarEndpoint(Endpoint endpoint) {
   return endpoint == Endpoint::kSidebar ||
          IsCatalogEndpoint(endpoint) ||
-         endpoint == Endpoint::kUpdateSidebar;
+         endpoint == Endpoint::kUpdateSidebar ||
+         endpoint == Endpoint::kTeamLogins;
 }
 
 bool ActivationService::IsCatalogEndpoint(Endpoint endpoint) {
@@ -842,10 +845,31 @@ void ActivationService::UpdateSidebarApp(std::string app_id,
                  std::move(reply));
 }
 
+bool ActivationService::HasTeamVault() const {
+  return !demo_ && HasSidebar() && sidebar_.FindBool("team_vault").value_or(false);
+}
+
+void ActivationService::FetchTeamLogins(const GURL& site,
+                                        std::string item_id,
+                                        SidebarReply reply) {
+  if (!HasTeamVault() || !site.SchemeIs(url::kHttpsScheme) ||
+      site.has_username() || site.has_password() ||
+      (!item_id.empty() && !ValidId(item_id))) {
+    std::move(reply).Run(std::nullopt);
+    return;
+  }
+  auto body = base::DictValue().Set("origin", url::Origin::Create(site).Serialize());
+  if (!item_id.empty()) {
+    body.Set("item_id", std::move(item_id));
+  }
+  SidebarRequest(Endpoint::kTeamLogins, std::move(body), std::move(reply));
+}
+
 void ActivationService::SidebarRequest(Endpoint endpoint,
                                        base::DictValue body,
                                        SidebarReply reply) {
   if (!HasSidebar() || !sidebar_supported_ || token_.empty() ||
+      (endpoint == Endpoint::kTeamLogins && !HasTeamVault()) ||
       base::TimeTicks::Now() >= token_expires_) {
     if (reply) {
       std::move(reply).Run(std::nullopt);
@@ -876,7 +900,9 @@ void ActivationService::OnSidebarResponse(Endpoint endpoint,
     ScheduleRefresh(base::Seconds(0));
   }
   bool valid = HasSidebar() && response.status == 200;
-  if (IsCatalogEndpoint(endpoint)) {
+  if (endpoint == Endpoint::kTeamLogins) {
+    valid = valid && HasTeamVault();
+  } else if (IsCatalogEndpoint(endpoint)) {
     valid = valid && ValidCatalog(response.json);
     if (valid && endpoint == Endpoint::kAppCatalog && response.json.size() == 1u) {
       SidebarRequest(Endpoint::kAppCatalogV2, {}, std::move(reply));
@@ -889,9 +915,11 @@ void ActivationService::OnSidebarResponse(Endpoint endpoint,
       next_sidebar_sync_ = base::TimeTicks::Now() + base::Minutes(5);
       if (sidebar_ != response.json) {
         sidebar_ = response.json.Clone();
+        auto cached = sidebar_.Clone();
+        cached.Remove("team_vault");
         prefs_->SetDict(demo_ ? kDemoSidebarPref : kSidebarPref,
                         base::DictValue().Set("installation", id_)
-                            .Set("data", sidebar_.Clone()));
+                            .Set("data", std::move(cached)));
         prefs_->CommitPendingWrite();
         changes_.Notify();
       }
@@ -1612,6 +1640,8 @@ std::string_view ActivationService::Path(Endpoint endpoint) {
       return "/api/v2/browser/devices/app-catalog";
     case Endpoint::kUpdateSidebar:
       return "/api/v2/browser/devices/sidebar/apps";
+    case Endpoint::kTeamLogins:
+      return "/api/v2/browser/devices/team-vault/logins";
   }
 }
 
@@ -1650,7 +1680,7 @@ void ActivationService::Request(Endpoint endpoint, base::DictValue body,
   std::string token =
       (IsGet(endpoint) || endpoint == Endpoint::kHeartbeat ||
        endpoint == Endpoint::kAcknowledgeConfiguration ||
-       endpoint == Endpoint::kUpdateSidebar)
+       IsSidebarEndpoint(endpoint))
           ? token_
           : std::string();
   auto sign = base::BindOnce(sign_proof_, id_, key_label_, std::move(method),
@@ -1691,6 +1721,9 @@ void ActivationService::Send(Endpoint endpoint, std::string body,
   } else if (sidebar) {
     request->headers.SetHeader("X-Ph-App-Catalog", "3");
   }
+  if (endpoint == Endpoint::kSidebar || endpoint == Endpoint::kUpdateSidebar) {
+    request->headers.SetHeader("X-Ph-Team-Vault", "1");
+  }
   if (endpoint == Endpoint::kConfiguration) {
     request->headers.SetHeader("X-Ph-Portal-Schema", "2");
     request->headers.SetHeader(
@@ -1712,7 +1745,8 @@ void ActivationService::Send(Endpoint endpoint, std::string body,
   auto& loader = sidebar ? sidebar_loader_ : loader_;
   loader = network::SimpleURLLoader::Create(std::move(request), kTraffic);
   loader->SetAllowHttpErrorResults(true);
-  loader->SetTimeoutDuration(base::Seconds(12));
+  loader->SetTimeoutDuration(endpoint == Endpoint::kTeamLogins
+                                 ? base::Seconds(22) : base::Seconds(12));
   if (!IsGet(endpoint)) {
     loader->AttachStringForUpload(std::move(body), "application/json");
   }
@@ -1721,6 +1755,8 @@ void ActivationService::Send(Endpoint endpoint, std::string body,
     max_response_size = kMaxConfigurationResponseSize;
   } else if (IsCatalogEndpoint(endpoint)) {
     max_response_size = kMaxCatalogResponseSize;
+  } else if (endpoint == Endpoint::kTeamLogins) {
+    max_response_size = 32 * 1024;
   }
   loader->DownloadToString(
       factory_.get(),
