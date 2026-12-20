@@ -70,7 +70,7 @@ class ActivationService {
 
   bool ShouldShowOnStartup() const;
   using DnsConfigurationCallback =
-      base::RepeatingCallback<base::DictValue(const std::string&, bool)>;
+      base::RepeatingCallback<base::DictValue(const std::string&, bool, bool)>;
   void SetDnsConfigurationCallback(DnsConfigurationCallback callback);
   base::DictValue GetState() const;
   base::DictValue GetHomeState() const;

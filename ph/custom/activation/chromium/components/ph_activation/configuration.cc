@@ -403,18 +403,33 @@ std::optional<Configuration> VerifyConfiguration(
   }
 
   if (dns) {
-    const auto* value = dns->Find("template");
-    if (dns->size() != 2 || dns->FindInt("version").value_or(-1) < 0 ||
-        !value || (!value->is_none() && !value->is_string())) {
-      return std::nullopt;
-    }
-    if (const auto* uri = value->GetIfString()) {
-      GURL url(uri->substr(0, uri->find('{')));
-      if (uri->size() > 255 || !url.is_valid() || !url.SchemeIs("https") ||
-          !url.has_host() || url.has_username() || url.has_password() ||
-          url.has_query() || url.has_ref() || url.HostIsIPAddress() ||
-          uri->find_first_of(" \t\r\n") != std::string::npos ||
-          (uri->find('{') != std::string::npos && !uri->ends_with("{?dns}"))) {
+    const auto valid_template = [](const std::string& uri) {
+      GURL url(uri.substr(0, uri.find('{')));
+      return uri.size() <= 255 && url.is_valid() && url.SchemeIs("https") &&
+             url.has_host() && !url.has_username() && !url.has_password() &&
+             !url.has_query() && !url.has_ref() && !url.HostIsIPAddress() &&
+             uri.find_first_of(" \t\r\n") == std::string::npos &&
+             (uri.find('{') == std::string::npos || uri.ends_with("{?dns}"));
+    };
+    const int dns_version = dns->FindInt("version").value_or(-1);
+    if (const auto* templates = dns->FindList("templates")) {
+      if (dns->size() != 3 || dns_version < 1 ||
+          dns->FindInt("group_id").value_or(0) < 1 ||
+          (templates->size() != 1 && templates->size() != 3)) {
+        return std::nullopt;
+      }
+      std::set<std::string_view> unique;
+      for (const auto& template_value : *templates) {
+        const auto* uri = template_value.GetIfString();
+        if (!uri || !valid_template(*uri) || !unique.insert(*uri).second) {
+          return std::nullopt;
+        }
+      }
+    } else {
+      const auto* value = dns->Find("template");
+      if (dns->size() != 2 || dns_version < 0 || !value ||
+          (!value->is_none() &&
+           (!value->is_string() || !valid_template(value->GetString())))) {
         return std::nullopt;
       }
     }

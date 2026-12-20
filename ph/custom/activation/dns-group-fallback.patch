@@ -1,0 +1,278 @@
+--- a/chrome/browser/net/dns_over_https_config_source.h
++++ b/chrome/browser/net/dns_over_https_config_source.h
+@@ -21,6 +21,9 @@
+   // Returns the DNS-over-HTTPS template URIs.
+   virtual std::string GetDnsOverHttpsTemplates() const = 0;
+ 
++  // Managed ph groups use their resolvers in priority order.
++  virtual bool UseOrderedDohFallback() const { return false; }
++
+   // Returns the `dns_over_https.automatic_mode_fallback_to_doh` pref value.
+   virtual bool AutomaticModeFallbackToDohEnabled() const = 0;
+ 
+--- a/chrome/browser/net/stub_resolver_config_reader.cc
++++ b/chrome/browser/net/stub_resolver_config_reader.cc
+@@ -431,6 +431,9 @@
+   if (secure_dns_mode != net::SecureDnsMode::kOff) {
+     doh_config = net::DnsOverHttpsConfig::FromStringLax(
+         GetDnsOverHttpsConfigSource()->GetDnsOverHttpsTemplates());
++    doh_config.set_ordered_fallback(
++        secure_dns_mode == net::SecureDnsMode::kSecure &&
++        GetDnsOverHttpsConfigSource()->UseOrderedDohFallback());
+     if (ShouldUseDohFallback(secure_dns_mode,
+                              *GetDnsOverHttpsConfigSource())) {
+       mode_details =
+--- a/net/dns/public/dns_over_https_config.h
++++ b/net/dns/public/dns_over_https_config.h
+@@ -52,7 +52,10 @@
+     return servers_;
+   }
+ 
+-  // Inverse of FromString().  Uses the JSON representation if necessary.
++  bool ordered_fallback() const { return ordered_fallback_; }
++  void set_ordered_fallback(bool ordered) { ordered_fallback_ = ordered; }
++
++  // Serializes the servers for FromString(), using JSON if necessary.
+   std::string ToString() const;
+ 
+   // Encodes the config as a Value.  Used to produce the JSON representation.
+@@ -65,6 +68,7 @@
+       std::vector<std::string> servers);
+ 
+   std::vector<DnsOverHttpsServerConfig> servers_;
++  bool ordered_fallback_ = false;
+ };
+ 
+ }  // namespace net
+--- a/net/dns/public/dns_over_https_config.cc
++++ b/net/dns/public/dns_over_https_config.cc
+@@ -131,7 +131,8 @@
+ }
+ 
+ bool DnsOverHttpsConfig::operator==(const DnsOverHttpsConfig& other) const {
+-  return servers() == other.servers();
++  return servers() == other.servers() &&
++         ordered_fallback() == other.ordered_fallback();
+ }
+ 
+ std::string DnsOverHttpsConfig::ToString() const {
+--- a/services/network/public/mojom/host_resolver.mojom
++++ b/services/network/public/mojom/host_resolver.mojom
+@@ -23,6 +23,7 @@
+ // The DNS over HTTPS configuration, containing zero or more servers.
+ struct DnsOverHttpsConfig {
+   array<DnsOverHttpsServerConfig> servers;
++  bool ordered_fallback;
+ };
+ 
+ // The secure DNS mode specifies what types of lookups (secure/insecure) should
+--- a/services/network/public/cpp/host_resolver_mojom_traits.h
++++ b/services/network/public/cpp/host_resolver_mojom_traits.h
+@@ -58,6 +58,9 @@
+   static const std::vector<net::DnsOverHttpsServerConfig>& servers(
+       const net::DnsOverHttpsConfig& doh_config) {
+     return doh_config.servers();
++  }
++  static bool ordered_fallback(const net::DnsOverHttpsConfig& doh_config) {
++    return doh_config.ordered_fallback();
+   }
+   static bool Read(network::mojom::DnsOverHttpsConfigDataView data,
+                    net::DnsOverHttpsConfig* out_config);
+--- a/services/network/public/cpp/host_resolver_mojom_traits.cc
++++ b/services/network/public/cpp/host_resolver_mojom_traits.cc
+@@ -114,6 +114,7 @@
+     return false;
+   }
+   *out_config = net::DnsOverHttpsConfig(std::move(servers));
++  out_config->set_ordered_fallback(data.ordered_fallback());
+   return true;
+ }
+ 
+--- a/net/dns/dns_server_iterator.cc
++++ b/net/dns/dns_server_iterator.cc
+@@ -33,6 +33,10 @@
+   CHECK(session_);
+   DCHECK(resolve_context_->IsCurrentSession(session_.get()));
+   DCHECK(AttemptAvailable());
++
++  if (session_->config().doh_config.ordered_fallback()) {
++    return next_index_++;
++  }
+ 
+   // Because AttemptAvailable() should always be true before running this
+   // function we can assume that an attemptable DoH server exists.
+@@ -91,6 +95,10 @@
+   if (!resolve_context_ || !session_ ||
+       !resolve_context_->IsCurrentSession(session_.get())) {
+     return false;
++  }
++
++  if (session_->config().doh_config.ordered_fallback()) {
++    return next_index_ < times_returned_.size();
+   }
+ 
+   for (size_t i = 0; i < times_returned_.size(); i++) {
+--- a/net/dns/dns_transaction.cc
++++ b/net/dns/dns_transaction.cc
+@@ -889,6 +889,11 @@
+     return dns_server_iterator_->AttemptAvailable();
+   }
+ 
++  bool UsesOrderedDohFallback() const {
++    return attempt_mode_ == DnsTransactionFactory::AttemptMode::kHttp &&
++           session_->config().doh_config.ordered_fallback();
++  }
++
+   // Resolves the result of a DnsAttempt until a terminal result is reached
+   // or it will complete asynchronously (ERR_IO_PENDING).
+   AttemptResult ProcessAttemptResult(AttemptResult result) {
+@@ -930,6 +935,15 @@
+                 result.attempt->server_index(), attempt_mode_, result.rv,
+                 session_.get());
+           }
++          if (UsesOrderedDohFallback()) {
++            // A timed-out resolver must not race with its successor.
++            ClearAttempts(nullptr);
++            if (!MoreAttemptsAllowed()) {
++              return AttemptResult(result.rv, nullptr);
++            }
++            result = MakeAttempt();
++            break;
++          }
+           if (MoreAttemptsAllowed()) {
+             result = MakeAttempt();
+             break;
+@@ -952,6 +966,15 @@
+         default:
+           // Server failure.
+           DCHECK(result.attempt);
++          if (UsesOrderedDohFallback() && result.attempt->GetResponse()) {
++            // A valid DNS response is final, even for an error RCODE. A
++            // different provider may not implement the same filtering policy.
++            resolve_context_->RecordServerSuccess(result.attempt->server_index(),
++                                                  attempt_mode_, session_.get());
++            net_log_.EndEventWithNetErrorCode(
++                NetLogEventType::DNS_TRANSACTION_QUERY, result.rv);
++            return result;
++          }
+ 
+           // If attempt is not the most recent attempt, means this error is for
+           // a previous attempt that already passed its fallback period and
+@@ -1162,6 +1185,9 @@
+ 
+   std::unique_ptr<DnsProbeRunner> CreateDohProbeRunner(
+       ResolveContext* resolve_context) override {
++    if (session_->config().doh_config.ordered_fallback()) {
++      return nullptr;
++    }
+     // Start a timer that will emit metrics after a timeout to indicate whether
+     // DoH auto-upgrade was successful for this session.
+     resolve_context->StartDohAutoupgradeSuccessTimer(session_.get());
+--- a/net/dns/dns_transaction_unittest.cc
++++ b/net/dns/dns_transaction_unittest.cc
+@@ -2199,6 +2199,105 @@
+   }
+ }
+ 
++TEST_F(DnsTransactionTest, OrderedDohUsesBackupsOnlyOnFailure) {
++  config_.secure_dns_mode = SecureDnsMode::kSecure;
++  ConfigureDohServers(/*use_post=*/true, /*num_doh_servers=*/3,
++                      /*make_available=*/false);
++  config_.doh_config.set_ordered_fallback(true);
++  ConfigureFactory();
++
++  // Previous outages must not reorder a new lookup.
++  for (int i = 0; i < config_.attempts; ++i) {
++    resolve_context_->RecordServerFailure(
++        0u, DnsTransactionFactory::AttemptMode::kHttp, ERR_CONNECTION_REFUSED,
++        session_.get());
++  }
++  for (int i = 0; i < 2; ++i) {
++    AddQueryAndErrorResponse(
++        0, kT0HostName, kT0Qtype, ERR_CONNECTION_REFUSED, SYNCHRONOUS,
++        Transport::HTTPS, nullptr, DnsQuery::PaddingStrategy::BLOCK_LENGTH_128,
++        /*enqueue_transaction_id=*/false);
++  }
++  AddQueryAndResponse(
++      0, kT0HostName, kT0Qtype, kT0ResponseDatagram, SYNCHRONOUS,
++      Transport::HTTPS, nullptr, DnsQuery::PaddingStrategy::BLOCK_LENGTH_128,
++      /*enqueue_transaction_id=*/false);
++  TransactionHelper fallback(kT0RecordCount);
++  fallback.StartTransaction(transaction_factory_.get(), kT0HostName, kT0Qtype,
++                            DnsTransactionFactory::AttemptMode::kHttp,
++                            resolve_context_.get());
++  fallback.RunUntilComplete();
++
++  AddQueryAndResponse(
++      0, kT0HostName, kT0Qtype, kT0ResponseDatagram, SYNCHRONOUS,
++      Transport::HTTPS, nullptr, DnsQuery::PaddingStrategy::BLOCK_LENGTH_128,
++      /*enqueue_transaction_id=*/false);
++  TransactionHelper recovered(kT0RecordCount);
++  recovered.StartTransaction(transaction_factory_.get(), kT0HostName, kT0Qtype,
++                             DnsTransactionFactory::AttemptMode::kHttp,
++                             resolve_context_.get());
++  recovered.RunUntilComplete();
++  const size_t order[] = {1, 2, 3, 1};
++  CheckServerOrder(order);
++}
++
++TEST_F(DnsTransactionTest, OrderedDohPreservesNegativeDnsAnswers) {
++  config_.secure_dns_mode = SecureDnsMode::kSecure;
++  ConfigureDohServers(/*use_post=*/true, /*num_doh_servers=*/3);
++  config_.doh_config.set_ordered_fallback(true);
++  ConfigureFactory();
++
++  AddQueryAndRcode(kT0HostName, kT0Qtype, dns_protocol::kRcodeREFUSED,
++                   SYNCHRONOUS, Transport::HTTPS,
++                   DnsQuery::PaddingStrategy::BLOCK_LENGTH_128,
++                   /*id=*/0, /*enqueue_transaction_id=*/false);
++  TransactionHelper refused(ERR_DNS_REFUSED);
++  refused.StartTransaction(transaction_factory_.get(), kT0HostName, kT0Qtype,
++                           DnsTransactionFactory::AttemptMode::kHttp,
++                           resolve_context_.get());
++  refused.RunUntilComplete();
++
++  AddQueryAndRcode(kT0HostName, kT0Qtype, dns_protocol::kRcodeNXDOMAIN,
++                   SYNCHRONOUS, Transport::HTTPS,
++                   DnsQuery::PaddingStrategy::BLOCK_LENGTH_128,
++                   /*id=*/0, /*enqueue_transaction_id=*/false);
++  TransactionHelper blocked(ERR_NAME_NOT_RESOLVED);
++  blocked.StartTransaction(transaction_factory_.get(), kT0HostName, kT0Qtype,
++                           DnsTransactionFactory::AttemptMode::kHttp,
++                           resolve_context_.get());
++  blocked.RunUntilComplete();
++  const size_t order[] = {1, 1};
++  CheckServerOrder(order);
++}
++
++TEST_F(DnsTransactionTestWithMockTime, OrderedDohContinuesAfterTimeout) {
++  config_.secure_dns_mode = SecureDnsMode::kSecure;
++  ConfigureDohServers(/*use_post=*/true, /*num_doh_servers=*/3);
++  config_.doh_config.set_ordered_fallback(true);
++  ConfigureFactory();
++
++  auto first = std::make_unique<DnsSocketData>(
++      0, kT0HostName, kT0Qtype, ASYNC, Transport::HTTPS, nullptr,
++      DnsQuery::PaddingStrategy::BLOCK_LENGTH_128);
++  first->AddReadError(ERR_IO_PENDING, ASYNC);
++  AddSocketData(std::move(first), /*enqueue_transaction_id=*/false);
++  AddQueryAndResponse(
++      0, kT0HostName, kT0Qtype, kT0ResponseDatagram, SYNCHRONOUS,
++      Transport::HTTPS, nullptr, DnsQuery::PaddingStrategy::BLOCK_LENGTH_128,
++      /*enqueue_transaction_id=*/false);
++
++  TransactionHelper helper(kT0RecordCount);
++  helper.StartTransaction(transaction_factory_.get(), kT0HostName, kT0Qtype,
++                          DnsTransactionFactory::AttemptMode::kHttp,
++                          resolve_context_.get());
++  base::RunLoop().RunUntilIdle();
++  ASSERT_FALSE(helper.has_completed());
++  FastForwardBy(resolve_context_->NextDohFallbackPeriod(0, session_.get()));
++  helper.RunUntilComplete();
++  const size_t order[] = {1, 2};
++  CheckServerOrder(order);
++}
++
+ // Fail first DoH server, then no fallbacks marked available in AUTOMATIC mode.
+ TEST_F(DnsTransactionTest, HttpsFailureThenNotAvailable_Automatic) {
+   config_.secure_dns_mode = SecureDnsMode::kAutomatic;

@@ -1369,14 +1369,28 @@ base::DictValue ActivationService::UpdateBrowserDns() {
   }
   const auto* dns = configuration_ ? &configuration_->dns : nullptr;
   const auto* selected = dns ? dns->FindString("template") : nullptr;
+  const auto* templates = dns ? dns->FindList("templates") : nullptr;
   const bool valid = configuration_ && configuration_->expires > base::Time::Now();
+  std::string template_group;
+  if (valid && templates) {
+    std::vector<std::string_view> urls;
+    for (const auto& value : *templates) {
+      urls.push_back(value.GetString());
+    }
+    template_group = base::JoinString(urls, "\n");
+  } else if (valid && selected) {
+    template_group = *selected;
+  }
   auto report = dns_configuration_callback_.Run(
-      selected && valid ? *selected : "", selected != nullptr);
+      template_group, selected || templates, templates != nullptr);
   const bool applied = report.FindBool("applied").value_or(false);
   report.Remove("applied");
   if (dns && valid && applied) {
     if (auto version = dns->FindInt("version")) {
       report.Set("version", *version);
+    }
+    if (auto group = dns->FindInt("group_id")) {
+      report.Set("group_id", *group);
     }
   }
   return report;
@@ -1712,7 +1726,8 @@ void ActivationService::Send(Endpoint endpoint, std::string body,
   request->headers.SetHeader("Accept", "application/json");
   // Keep the authenticated control API reachable if the published DNS fails.
   // This setting is scoped to these browser-process requests.
-  if (configuration_ && configuration_->dns.FindString("template")) {
+  if (configuration_ && (configuration_->dns.FindString("template") ||
+                         configuration_->dns.FindList("templates"))) {
     request->trusted_params.emplace();
     request->trusted_params->disable_secure_dns = true;
   }
@@ -1729,7 +1744,7 @@ void ActivationService::Send(Endpoint endpoint, std::string body,
     request->headers.SetHeader(
         "X-Ph-Portal-Features",
         dns_configuration_callback_ && !demo_
-            ? "announcement-readings, shared-widgets, dns-over-https"
+            ? "announcement-readings, shared-widgets, dns-over-https, dns-resolver-groups"
             : "announcement-readings, shared-widgets");
   }
   if (endpoint == Endpoint::kConfiguration && configuration_ &&

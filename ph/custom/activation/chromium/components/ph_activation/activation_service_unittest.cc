@@ -55,8 +55,10 @@ class SignedConfiguration {
  public:
   std::string root() const { return Encode(root_.ToEd25519PublicKey()); }
 
-  base::DictValue Envelope(int version, std::string_view audience = kInstallation,
-                            std::string_view link = "https://ph.fr/") const {
+  base::DictValue Envelope(int version,
+                           std::string_view audience = kInstallation,
+                           std::string_view link = "https://ph.fr/",
+                           base::DictValue dns = base::DictValue()) const {
     const int now = issued_;
     const auto manifest = base::DictValue()
         .Set("schema_version", 1)
@@ -100,6 +102,9 @@ class SignedConfiguration {
         .Set("pharmacy", base::DictValue().Set("id", "1").Set("name", "Pharmacie test"))
         .Set("groups", base::ListValue())
         .Set("dashboard", std::move(dashboard));
+    if (!dns.empty()) {
+      document.Set("dns", std::move(dns));
+    }
     return base::DictValue()
         .Set("key_manifest", Sign(root_, "ph-configuration-keys+jws",
                                  "ph-configuration-root", manifest.Clone()))
@@ -462,6 +467,36 @@ TEST_F(ActivationServiceTest, RejectsWrongAudienceTamperedSignatureAndUnsafeLink
   auto position = document->rfind('.') + 1;
   (*document)[position] = (*document)[position] == 'A' ? 'B' : 'A';
   EXPECT_FALSE(VerifyConfiguration(envelope, signed_config.root(), kInstallation));
+}
+
+TEST_F(ActivationServiceTest, AcceptsOnlyValidOrderedResolverGroups) {
+  SignedConfiguration signed_config;
+  constexpr std::string_view primary = "https://dns.nextdns.io/abc123/poste";
+  constexpr std::string_view secondary =
+      "https://security.cloudflare-dns.com/dns-query";
+  constexpr std::string_view tertiary = "https://dns.google/dns-query";
+  auto dns = base::DictValue()
+                 .Set("group_id", 5)
+                 .Set("version", 2)
+                 .Set("templates", base::ListValue()
+                                       .Append(primary)
+                                       .Append(secondary)
+                                       .Append(tertiary));
+  auto configuration = VerifyConfiguration(
+      signed_config.Envelope(1, kInstallation, "https://ph.fr/", dns.Clone()),
+      signed_config.root(), kInstallation);
+  ASSERT_TRUE(configuration);
+  EXPECT_EQ(configuration->dns, dns);
+
+  dns.Set("templates", base::ListValue().Append(primary).Append(secondary));
+  EXPECT_FALSE(VerifyConfiguration(
+      signed_config.Envelope(1, kInstallation, "https://ph.fr/", dns.Clone()),
+      signed_config.root(), kInstallation));
+
+  dns.Set("templates", base::ListValue().Append(primary).Append(primary).Append(tertiary));
+  EXPECT_FALSE(VerifyConfiguration(
+      signed_config.Envelope(1, kInstallation, "https://ph.fr/", std::move(dns)),
+      signed_config.root(), kInstallation));
 }
 
 TEST_F(ActivationServiceTest, UsesVerifiedCacheOfflineAndHidesExpiredContent) {
